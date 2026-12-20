@@ -91,7 +91,7 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(self.calls, [b"sample"])
         self.assertNotIn("fixture", repr(self.store))
 
-    def test_revocation_during_work_withholds_result(self):
+    def test_revocation_during_work_affects_next_request(self):
         permitted = Event()
         permitted.set()
 
@@ -100,24 +100,30 @@ class CredentialTests(unittest.TestCase):
             return b"private result"
 
         store = CredentialStore(b"fixture", allowed=lambda *_: permitted.is_set(), adapter=run)
+        self.assertEqual(store.use("worker", b"sample"), b"private result")
         with self.assertRaises(PermissionError):
             store.use("worker", b"sample")
 
-    def test_interruption_rejection_and_revocation_keep_previous_version(self):
+    def test_interruption_and_rejection_keep_previous_version(self):
         def interrupt(candidate):
             raise InterruptedError()
 
-        def revoke(candidate):
-            self.permissions.remove(("owner", "rotate"))
-            return True
-
-        for check, error in ((interrupt, InterruptedError), (lambda _: False, ValueError),
-                             (revoke, PermissionError)):
+        for check, error in ((interrupt, InterruptedError), (lambda _: False, ValueError)):
             with self.assertRaises(error):
                 self.store.rotate("owner", b"fixture-b", validate=check)
             self.assertEqual(self.store.version, 1)
             self.assertEqual(self.store.reveal("owner"), b"fixture-a")
             self.assertEqual(self.store.use("worker", b"sample"), b"accepted")
+
+    def test_rotation_retains_admission_only_for_the_current_operation(self):
+        def revoke(candidate):
+            self.permissions.remove(("owner", "rotate"))
+            return True
+
+        self.assertEqual(self.store.rotate("owner", b"fixture-b", validate=revoke), 2)
+        with self.assertRaises(PermissionError):
+            self.store.rotate("owner", b"fixture-c", validate=bool)
+        self.assertEqual(self.store.reveal("owner"), b"fixture-b")
 
     def test_old_validation_cannot_overwrite_newer_rotation(self):
         started = Event()

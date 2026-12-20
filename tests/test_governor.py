@@ -6,6 +6,7 @@ from threading import Event
 from time import monotonic, sleep
 
 from craft_shared.governor import Governor
+from craft_shared.request import RequestScope, admission
 
 
 def allow():
@@ -82,7 +83,7 @@ class SchedulerTests(unittest.TestCase):
         effects = []
 
         def run(key):
-            with slot(governor, key, allowed=permitted.is_set):
+            with slot(governor, key, allowed=admission(permitted.is_set)):
                 effects.append(key)
 
         with ThreadPoolExecutor(2) as pool:
@@ -134,6 +135,50 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(governor.active, 0)
         self.assertEqual(governor.summary()["outcomes"], {"cancelled": 1, "timed_out": 1})
 
+    def test_internal_pause_keeps_original_decision_and_new_work_waits_for_admission(self):
+        governor = Governor()
+        grants = {"first"}
+        checks = []
+
+        def admitted(name):
+            checks.append(name)
+            return name in grants
+
+        def run(key, guard):
+            with slot(governor, key, allowed=guard) as lease:
+                lease.check()
+
+        self.assertTrue(admitted("first"))
+        with RequestScope() as active, ThreadPoolExecutor(3) as pool:
+            with slot(governor, "holder"):
+                continued = pool.submit(run, "resume", active.guard(allow))
+                denied = pool.submit(run, "next", admission(lambda: admitted("first")))
+                added = pool.submit(run, "another", admission(lambda: admitted("second")))
+                for key in ("resume", "next", "another"):
+                    self.wait_for_queue(governor, key)
+                self.assertEqual(checks, ["first"])
+                grants.clear()
+                grants.add("second")
+            continued.result(3)
+            self.assertRaises(PermissionError, denied.result, 3)
+            added.result(3)
+        self.assertCountEqual(checks, ["first", "first", "second"])
+
+    def test_cancel_request_wakes_internal_waiter_while_capacity_is_held(self):
+        governor = Governor()
+        with RequestScope() as request, ThreadPoolExecutor(1) as pool:
+            def wait():
+                with slot(governor, "paused", allowed=request.guard(allow)):
+                    self.fail()
+
+            with slot(governor, "holder"):
+                pending = pool.submit(wait)
+                self.wait_for_queue(governor, "paused")
+                request.cancel()
+                self.assertRaises(CancelledError, pending.result, 3)
+                self.assertEqual(governor.active, 1)
+                self.assertEqual(governor.pending, ())
+
     def test_guard_failure_releases_and_retry_uses_new_id(self):
         governor = Governor()
 
@@ -183,18 +228,20 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lease.record(cache_hit=1)
 
-    def test_cancel_at_exit_and_mid_run_revocation_release_capacity(self):
+    def test_cancel_at_exit_and_revocation_on_next_admission(self):
         governor = Governor()
         with self.assertRaises(CancelledError):
             with slot(governor, "running"):
                 self.assertTrue(governor.cancel("running"))
         permit = Event()
         permit.set()
+        with slot(governor, "admitted", allowed=admission(permit.is_set)) as lease:
+            permit.clear()
+            lease.check()
         with self.assertRaises(PermissionError):
-            with slot(governor, "revoked", allowed=permit.is_set) as lease:
-                permit.clear()
-                lease.check()
+            with slot(governor, "revoked", allowed=admission(permit.is_set)):
+                self.fail("A new request used revoked access")
         with slot(governor, "replacement", timeout=0):
             self.assertEqual(governor.active, 1)
         self.assertEqual(governor.summary()["outcomes"],
-                         {"cancelled": 1, "denied": 1, "completed": 1})
+                         {"cancelled": 1, "denied": 1, "completed": 2})

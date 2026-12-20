@@ -23,6 +23,20 @@ The test run should end with `OK`. When installing both repositories, follow the
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
+## One authorization decision per request
+
+The application establishes identity, session, purpose, action, destination and the exact allowed revisions from one consistent data-store decision when work starts. Keep those inputs fixed through internal pauses and delivery. Later grants, expiry and revocation apply to the next independent request. A new search, retrieval of a previous result, retry after failure or restart needs fresh admission. A session, cache entry or queue position cannot stand in for admission.
+
+For **new work waiting for capacity**, import `admission` from `craft_shared.request` and pass `allowed=admission(decide)` to `Governor.slot`. The governor calls `decide` once when a slot becomes available. The caller must obtain and retain the approved inputs then. A successful admission requires exactly `True`. Further `lease.check()` calls check cancellation and lease lifetime without calling the authority again. An ordinary unmarked callback remains a live technical check.
+
+For **an internal step of already admitted work**, create one `craft_shared.request.RequestScope` after the application has fixed the inputs. Share that object only with trusted steps of this request. Use it as a context manager or close it in `finally`, after the last output. The scope carries no data permissions and cannot be copied, serialized or resumed in another process.
+
+Pass `allowed=scope.guard(live_route)` directly to each internal slot. The returned guard checks that the request remains active and that the delivery route is still permitted. Keep the approved provider, model, purpose and token limits as upper bounds. Use `Policy.resolve` with both the original and the current processing limits before transmission. Changes must never widen the approved route or silently enable a fallback. Call `lease.check()` at interruptible boundaries and before sending data. Outside a slot, call `scope.check()` before returning results.
+
+Calling `scope.cancel()` or cancelling a bound attempt invalidates the whole request and wakes queued internal steps. An active worker releases capacity when it exits. A queue timeout does not grant capacity. Close an abandoned request even if it never resumed. Each operation of the synthetic credential adapter also checks admission once. Rotation still requires successful validation and an unchanged credential version.
+
+On Windows and Linux, verify that queued new work sees changed permissions and an admitted request retains its original decision. Check that route denial stops delivery, cancellation releases capacity and a completed scope or lease cannot be reused. Run the tests in `test_request.py`, `test_governor.py` and `test_policy.py` with the local checks above.
+
 ## TCP endpoint plans
 
 Use `craft_shared.network.validate(config)` for a static check. It returns a fresh dictionary with normalized IP addresses and URL, preserving omitted fields. The caller must reject duplicate JSON keys before building the dictionary. No DNS lookup or connection is needed.

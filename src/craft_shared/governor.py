@@ -2,12 +2,14 @@
 
 from collections import deque
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from math import isfinite
 from threading import Condition, Event, TIMEOUT_MAX
 from time import monotonic
 from typing import Callable, Iterator
+
+from .request import _Admission, _BoundGuard
 
 
 @dataclass(frozen=True)
@@ -27,16 +29,28 @@ class Lease:
 
     def __init__(self, allowed: Callable[[], bool]):
         self._allowed = allowed
+        self._scope = allowed.scope if isinstance(allowed, _BoundGuard) else None
+        self._admitted = False
+        self._released = False
         self._cancelled = Event()
         self._model_seconds = self._cache_hit = self._retry = None
 
+    def _active(self) -> None:
+        if self._cancelled.is_set():
+            raise CancelledError()
+        if self._released:
+            raise PermissionError("Lease released")
+        if self._scope is not None:
+            self._scope.check()
+
     def check(self) -> None:
-        if self._cancelled.is_set():
-            raise CancelledError()
-        if self._allowed() is not True:
-            raise PermissionError("Access denied")
-        if self._cancelled.is_set():
-            raise CancelledError()
+        """Admit once. A bound route remains subject to live delivery checks."""
+        self._active()
+        if not self._admitted or not isinstance(self._allowed, _Admission):
+            if self._allowed() is not True:
+                raise PermissionError("Access denied")
+            self._admitted = True
+        self._active()
 
     def record(self, *, cache_hit: bool | None = None, retry: bool | None = None,
                model_seconds: float | None = None) -> None:
@@ -113,8 +127,11 @@ class Governor:
             if lease is None or lease._cancelled.is_set():
                 return False
             lease._cancelled.set()
+            scope = lease._scope
             self._condition.notify_all()
-            return True
+        if scope is not None:
+            scope.cancel()
+        return True
 
     def _next(self) -> str:
         foreground = self._queues["interactive"]
@@ -126,7 +143,7 @@ class Governor:
     @contextmanager
     def slot(self, attempt_id: str, *, kind: str, allowed: Callable[[], bool],
              timeout: float = 60) -> Iterator[Lease]:
-        """Timeout applies to queueing. The access guard runs just before entry."""
+        """Use admission(decide) for new work. All other guards remain live."""
         if not isinstance(attempt_id, str) or not attempt_id.strip():
             raise ValueError("Expected a nonempty attempt ID")
         if kind not in self._queues or not callable(allowed):
@@ -145,10 +162,10 @@ class Governor:
             self._leases[attempt_id] = lease
             queue.append(attempt_id)
         try:
-            with self._condition:
+            watch = lease._scope._watch(self._condition) if lease._scope else nullcontext()
+            with watch, self._condition:
                 while True:
-                    if lease._cancelled.is_set():
-                        raise CancelledError()
+                    lease._active()
                     if len(self._running) < self._capacity and self._next() == attempt_id:
                         queue.popleft()
                         self._running.add(attempt_id)
@@ -167,6 +184,7 @@ class Governor:
             lease.check()
             entered = monotonic()
             yield lease
+            lease._active()
             outcome = "completed"
         except CancelledError:
             outcome = "cancelled"
@@ -184,6 +202,8 @@ class Governor:
                 if attempt_id in queue:
                     queue.remove(attempt_id)
                 self._running.discard(attempt_id)
+                lease._released = True
+                lease._allowed = lease._scope = None
                 del self._leases[attempt_id]
                 self._history.append(Timing(
                     attempt_id, kind, outcome,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "craft-evidence-shared"
-version = "0.2.0.dev0"
+version = "0.2.0.dev1"
 description = "Local PDF evidence extraction and model resource management"
 requires-python = ">=3.10"
 license = "Apache-2.0"

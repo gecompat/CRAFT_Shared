@@ -67,7 +67,7 @@ class Selection:
 
 
 class Policy:
-    """Resolve only the named choice and enforce every supplied boundary."""
+    """Enforce the processing and delivery limits supplied for this specific call."""
 
     def __init__(self, steps: Mapping[str, Step]):
         self._steps = dict(steps)
@@ -100,8 +100,10 @@ class CredentialStore:
     """Single synthetic credential, with a trusted adapter fixed at construction.
 
     The adapter handles key material privately. Callers supply only a request.
-    A rotation validates a candidate before publishing it. In-flight requests
-    retain their snapshot. This in-memory fixture provides no durable storage.
+    Each public operation has one admission decision. An admitted operation
+    retains that decision while its adapter runs. A rotation must still validate
+    the candidate and cannot overwrite a concurrent rotation. This in-memory
+    fixture provides no durable storage.
     """
 
     def __init__(self, initial: bytes, *, allowed: Callable[[str, str], bool],
@@ -129,9 +131,7 @@ class CredentialStore:
         self._require(actor, "use")
         with self._lock:
             key = self._state[1]
-        response = self._adapter(key, request)
-        self._require(actor, "use")
-        return response
+        return self._adapter(key, request)
 
     def reveal(self, actor: str) -> bytes:
         self._require(actor, "reveal")
@@ -146,7 +146,6 @@ class CredentialStore:
         version = self.version
         if validate(candidate) is not True:
             raise ValueError("Candidate rejected")
-        self._require(actor, "rotate")
         with self._lock:
             if self._state[0] != version:
                 raise RuntimeError("Credential changed during validation")
