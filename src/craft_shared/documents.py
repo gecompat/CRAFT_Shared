@@ -67,7 +67,8 @@ def extract_pdf(data: bytes, cache: dict[str, str]) -> list[dict]:
                     method = "ocr"
                     raw, digest, hit = _scan(page, cache)
 
-                blocks = [line.strip() for line in raw.splitlines() if line.strip()]
+                # Preserve internal blank lines as hard evidence boundaries.
+                blocks = [line.strip() for line in raw.strip().splitlines()]
                 text = "\n".join(blocks)
                 if method == "native":
                     digest = _digest("native-v1", text.encode("utf-8"))
