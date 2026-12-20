@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "craft-evidence-shared"
+version = "0.1.0"
+description = "Local PDF evidence extraction and model resource management"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = [
+  "numpy>=1.26,<3",
+  "onnxruntime>=1.20,<2",
+  "tokenizers==0.22.1",
+  "pypdfium2>=5,<6",
+  "Pillow>=11,<14",
+  "pytesseract>=0.3.13,<0.4"
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
