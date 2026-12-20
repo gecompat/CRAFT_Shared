@@ -13,7 +13,15 @@ Keep the library reusable across applications. The caller owns authorization, do
 
 - Respect the caller's processing limits. Do not select an unapproved provider or add an implicit network fallback. Keep credentials and policy decisions outside reusable text processing.
 - Keep OCR caches isolated across trust boundaries. Preserve reading order, page references and evidence boundaries. Never compare vectors from incompatible profiles.
-- Avoid dependencies on an application or optional module. Document changes to public interfaces and update the caller tests. Evaluate Windows and Linux paths by required functionality.
+- Avoid dependencies on an application or optional module. Document changes to public interfaces and update the caller tests.
+
+## Platform requirements
+
+Windows and Linux are equally required targets.
+
+- Avoid unnecessary operating system dependencies. Isolate platform-specific functions behind portable interfaces. Design these interfaces for future macOS support. Full macOS implementation and testing are not yet required.
+- Define acceptance criteria for both targets and run the relevant tests on each. For affected library functions, verify PDF and OCR page boundaries, model runtime compatibility, policy enforcement, queue cancellation and resource release through the public interfaces.
+- Record the checks and results separately for each target in the pull request. Explain any deviation, its impact and the follow-up needed. Mark skipped or blocked checks explicitly. A pass on one target does not establish a pass on the other.
 
 ## Before submitting
 
