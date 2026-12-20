@@ -18,4 +18,4 @@ You should see `True` followed by `False`. Call the function once per page so a 
 
 Read the [integration guide](docs/INTEGRATION.md) for installation, PDF extraction, model inputs and resource limits. The caller decides which documents can be read. The library provides no user accounts or document store.
 
-[Contributor instructions](AGENTS.md) · [Apache 2.0 license](LICENSE)
+[Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
