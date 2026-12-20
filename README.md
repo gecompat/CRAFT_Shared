@@ -1,18 +1,21 @@
-# CRAFT_Shared
+# CRAFT Shared
 
-Shared Python components for PDF processing, local retrieval and resource management. The first milestone is an isolated, synthetic pilot.
+A Python library for developers building document search. It extracts PDF text, preserves page boundaries and prepares passages for local search. It also provides tools to select a permitted model and limit concurrent work. For a search interface and a guided demonstration, start with [CRAFT](https://github.com/gecompat/CRAFT).
 
-Licensed under the Apache License, Version 2.0. No third-party model weights are distributed here.
+## Try a phrase across two lines
 
-## Local checks
+A line break can split a phrase on a PDF page. An omitted block must stop the match. With Python 3.10 or later, try this from the root of the checkout. This example only needs the Python standard library.
 
-Use a fresh Python 3.10+ environment. Install this checkout with `python -m pip install .`, then run `python -B -m unittest discover -s tests`. No database, Internet connection or model download is needed by these unit tests.
+```sh
+cd src
+python -B -c "from craft_shared.documents import contains_phrase as match; print(match(['valve', 'closed'], 'valve closed')); print(match(['valve', '', 'closed'], 'valve closed'))"
+cd ..
+```
 
-## Integration boundary
+You should see `True` followed by `False`. Call the function once per page so a phrase cannot span two pages.
 
-- `documents.extract_pdf` takes PDF bytes and a caller-owned OCR cache. Native text takes precedence. Raster-only pages use Tesseract 5 with German language data. Keep caches isolated by trust domain and invalidate them when the OCR engine or language files change. The pilot treats one page as the evidence unit and the first line of the document as optional scan context.
-- `embeddings.Embedder` uses CPU inference from a supplied local directory. It expects the ONNX export and tokenizer of multilingual-e5-small. The caller verifies the artifact hashes. Inputs are limited to 512 tokens. The short pilot fixtures fit within that limit. Split longer evidence before use. Profile B is a coordinate permutation for compatibility testing, not a second model family.
-- `policy` resolves individual configured steps within all applicable restrictions. The credential adapter is an in-memory test fixture. It is not a secrets manager.
-- `governor.Governor` queues local work with cooperative cancellation and admission checks. Use a single shared instance within a process. A separate authority must enforce capacity across processes.
+## Use the library
 
-The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
+Read the [integration guide](docs/INTEGRATION.md) for installation, PDF extraction, model inputs and resource limits. The caller decides which documents can be read. The library provides no user accounts or document store.
+
+[Contributor instructions](AGENTS.md) · [Apache 2.0 license](LICENSE)
