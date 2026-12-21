@@ -4,6 +4,7 @@ import unittest
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
+from unittest.mock import patch
 
 from craft_shared.governor import Governor
 from craft_shared.request import RequestScope, admission
@@ -24,6 +25,121 @@ class SchedulerTests(unittest.TestCase):
             if monotonic() >= deadline:
                 self.fail("Worker did not queue")
             sleep(0.001)
+
+    def test_capacity_changes_respect_configured_bounds(self):
+        for bounds in ({"min_capacity": -1}, {"min_capacity": True},
+                       {"min_capacity": 2}, {"max_capacity": 0},
+                       {"max_capacity": 2.0}):
+            with self.subTest(bounds=bounds), self.assertRaises(ValueError):
+                Governor(**bounds)
+
+        governor = Governor(2, min_capacity=1, max_capacity=3)
+        for value in (0, 4, True, 2.0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                governor.set_capacity(value)
+            self.assertEqual(governor.capacity, 2)
+        governor.set_capacity(1)
+        self.assertEqual(governor.capacity, 1)
+        governor.set_capacity(3)
+        self.assertEqual(governor.capacity, 3)
+        with self.assertRaises(ValueError):
+            Governor(2).set_capacity(3)
+
+    def test_reduction_drains_running_leases_before_next_grant(self):
+        governor = Governor(2)
+
+        def wait_for_slot():
+            with slot(governor, "queued"):
+                return governor.active
+
+        with ThreadPoolExecutor(1) as pool:
+            with slot(governor, "first") as first:
+                with slot(governor, "second") as second:
+                    queued = pool.submit(wait_for_slot)
+                    self.wait_for_queue(governor, "queued")
+                    governor.set_capacity(1)
+                    self.assertEqual(governor.active, 2)
+                    first.check()
+                    second.check()
+                self.assertEqual(governor.active, 1)
+                self.assertEqual(governor.pending, ("queued",))
+                with self.assertRaises(TimeoutError):
+                    with slot(governor, "excess", timeout=0):
+                        self.fail("The reduced limit allowed another lease")
+            self.assertEqual(queued.result(3), 1)
+        self.assertEqual(governor.active, 0)
+        self.assertEqual(governor.pending, ())
+
+    def test_increase_wakes_waiter_while_existing_lease_is_still_active(self):
+        governor = Governor(1, max_capacity=2)
+
+        def wait_for_slot():
+            with slot(governor, "queued"):
+                return governor.active
+
+        with ThreadPoolExecutor(1) as pool, slot(governor, "existing"):
+            queued = pool.submit(wait_for_slot)
+            self.wait_for_queue(governor, "queued")
+            governor.set_capacity(2)
+            self.assertEqual(queued.result(3), 2)
+
+    def test_pause_queues_and_resumes_background_work_under_existing_rules(self):
+        governor = Governor(min_capacity=0)
+        permitted = Event()
+        permitted.set()
+        completed = []
+
+        def wait_for_slot(key, kind="background", allowed=allow):
+            with slot(governor, key, kind=kind, allowed=allowed):
+                completed.append(key)
+
+        governor.set_capacity(0)
+        with ThreadPoolExecutor(4) as pool:
+            background = pool.submit(wait_for_slot, "background")
+            self.wait_for_queue(governor, "background")
+            cancelled = pool.submit(wait_for_slot, "cancelled")
+            self.wait_for_queue(governor, "cancelled")
+            denied = pool.submit(wait_for_slot, "denied", allowed=admission(permitted.is_set))
+            self.wait_for_queue(governor, "denied")
+            interactive = pool.submit(wait_for_slot, "interactive", "interactive")
+            self.wait_for_queue(governor, "interactive")
+            self.assertEqual(governor.active, 0)
+            self.assertTrue(governor.cancel("cancelled"))
+            with self.assertRaises(CancelledError):
+                cancelled.result(3)
+            permitted.clear()
+            governor.set_capacity(1)
+            interactive.result(3)
+            background.result(3)
+            with self.assertRaises(PermissionError):
+                denied.result(3)
+        self.assertEqual(completed, ["interactive", "background"])
+        self.assertEqual(governor.active, 0)
+        self.assertEqual(governor.pending, ())
+
+    def test_capacity_increase_never_grants_expired_waiter(self):
+        governor = Governor(0, min_capacity=0, max_capacity=1)
+        deadline_passed = Event()
+
+        def clock():
+            return 15.0 if deadline_passed.is_set() else 10.0
+
+        def wait_for_slot():
+            with slot(governor, "expired", timeout=5):
+                self.fail("An expired waiter acquired a slot")
+
+        with patch("craft_shared.governor.monotonic", clock), ThreadPoolExecutor(1) as pool:
+            queued = pool.submit(wait_for_slot)
+            self.wait_for_queue(governor, "expired")
+            # Deliver the deadline and capacity change in the same scheduler observation.
+            with governor._condition:
+                deadline_passed.set()
+                governor.set_capacity(1)
+            with self.assertRaises(TimeoutError):
+                queued.result(3)
+        with slot(governor, "immediate", timeout=0):
+            self.assertEqual(governor.active, 1)
+        self.assertEqual(governor.summary()["outcomes"], {"timed_out": 1, "completed": 1})
 
     def test_two_workers_overlap_third_waits_and_failure_releases(self):
         governor = Governor(2)

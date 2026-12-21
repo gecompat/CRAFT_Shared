@@ -76,9 +76,16 @@ class Governor:
     lifetime of this instance. History is kept in memory for the duration of a run.
     """
 
-    def __init__(self, capacity: int = 1):
-        if type(capacity) is not int or capacity < 1:
-            raise ValueError("Capacity must be a positive integer")
+    def __init__(self, capacity: int = 1, *, min_capacity: int = 1,
+                 max_capacity: int | None = None):
+        if max_capacity is None:
+            max_capacity = capacity
+        if (type(capacity) is not int or type(min_capacity) is not int
+                or type(max_capacity) is not int
+                or not 0 <= min_capacity <= capacity <= max_capacity):
+            raise ValueError("Expected integer capacities with 0 <= minimum <= initial <= maximum")
+        self._min_capacity = min_capacity
+        self._max_capacity = max_capacity
         self._capacity = capacity
         self._condition = Condition()
         self._queues = {"interactive": deque(), "background": deque()}
@@ -87,6 +94,23 @@ class Governor:
         self._seen: set[str] = set()
         self._history: list[Timing] = []
         self._burst = 0
+
+    @property
+    def capacity(self) -> int:
+        """Current admission limit. Active leases can exceed it after a reduction."""
+        with self._condition:
+            return self._capacity
+
+    def set_capacity(self, capacity: int) -> None:
+        """Change the admission limit within the configured bounds."""
+        if (type(capacity) is not int
+                or not self._min_capacity <= capacity <= self._max_capacity):
+            raise ValueError("Capacity is outside the configured bounds")
+        with self._condition:
+            increased = capacity > self._capacity
+            self._capacity = capacity
+            if increased:
+                self._condition.notify_all()
 
     @property
     def pending(self) -> tuple[str, ...]:
@@ -166,7 +190,10 @@ class Governor:
             with watch, self._condition:
                 while True:
                     lease._active()
-                    if len(self._running) < self._capacity and self._next() == attempt_id:
+                    remaining = timeout - (monotonic() - started)
+                    if ((timeout == 0 or remaining > 0)
+                            and len(self._running) < self._capacity
+                            and self._next() == attempt_id):
                         queue.popleft()
                         self._running.add(attempt_id)
                         if kind == "interactive" and self._queues["background"]:
@@ -176,7 +203,6 @@ class Governor:
                         granted = monotonic()
                         self._condition.notify_all()
                         break
-                    remaining = timeout - (monotonic() - started)
                     if remaining <= 0:
                         outcome = "timed_out"
                         raise TimeoutError("Slot wait expired")

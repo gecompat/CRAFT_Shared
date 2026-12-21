@@ -23,6 +23,21 @@ The test run should end with `OK`. When installing both repositories, follow the
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
+## Adjust local worker capacity
+
+Share one `Governor` across the worker threads that compete for the same resources. Configure the initial capacity and the inclusive bounds when creating the governor. By default, the minimum is one and the maximum is the initial capacity. To allow admission to pause, explicitly set the minimum to zero.
+
+```python
+from craft_shared.governor import Governor
+
+governor = Governor(2, min_capacity=0, max_capacity=4)
+governor.set_capacity(0)  # Pause new slot grants while active leases finish.
+governor.set_capacity(2)  # Wake queued workers.
+assert governor.capacity == 2
+```
+
+Call `set_capacity` from trusted application code after applying the operator's policy. Values outside the configured bounds raise `ValueError` and leave the current limit in effect. After a decrease, `active` may temporarily exceed `capacity`. The governor makes no new grants until active leases fall below the limit. Increasing the limit wakes queued workers and applies the usual FIFO and bounded interactive priority. Queued work keeps its original timeout and cancellation and admission checks. Callers must choose a timeout appropriate for each kind of work. An attempt that has timed out requires an explicit new attempt with a fresh ID.
+
 ## One authorization decision per request
 
 The application establishes identity, session, purpose, action, destination and the exact allowed revisions from one consistent data-store decision when work starts. Keep those inputs fixed through internal pauses and delivery. Later grants, expiry and revocation apply to the next independent request. A new search, retrieval of a previous result, retry after failure or restart needs fresh admission. A session, cache entry or queue position cannot stand in for admission.
