@@ -87,6 +87,58 @@ class PlanTests(unittest.TestCase):
         self.assertRaises(NetworkError, validate, _plan(_service(bind="::1"),
                                                         _service("index", "0:0::1")))
 
+    def test_native_tls_and_lan_http(self):
+        tls = {"certfile": "demo.cert", "keyfile": "demo.key"}
+        plan = _plan(_service(bind="fd00::1", port=443), tls=tls,
+                     external_url="HTTPS://[fd00:0::1]:443/")
+        result = validate(plan)
+        self.assertEqual(result["external_url"], "https://[fd00::1]")
+        self.assertEqual(validate(result), result)
+        result["tls"].clear()
+        self.assertEqual(len(tls), 2)
+        for bind, host in (("::1", "localhost"), ("127.0.0.1", "127.0.0.1"),
+                           ("fd00::1", "[fd00::1]"), ("10.0.0.1", "portal.example")):
+            plan = _plan(_service(bind=bind, port=80), lan_http_acknowledged=True,
+                         external_url=f"HTTP://{host}:80/")
+            with patch("craft_shared.network.socket.getaddrinfo") as resolve:
+                self.assertEqual(validate(plan)["external_url"], f"http://{host}")
+                resolve.assert_not_called()
+
+    def test_direct_publication_matches_host_endpoint(self):
+        internal = _service(bind="10.0.0.1", network="inside", port=8000)
+        publication = dict(internal, publish={"bind": "10.0.0.2", "port": 9000})
+        for scheme, options in (("https", {"tls": {"certfile": "a", "keyfile": "b"}}),
+                                ("http", {"lan_http_acknowledged": True})):
+            for service, host in ((internal, "10.0.0.1:8000"), (publication, "10.0.0.2:9000")):
+                plan = _plan(service, external_url=f"{scheme}://{host}", **options)
+                self.assertEqual(validate(plan), plan)
+            for host in ("10.0.0.2:8000", "10.0.0.1:9000", "localhost:9000",
+                         "10.0.0.2:9000/path", "10.0.0.2", "192.0.2.1:9000"):
+                self.assertRaises(NetworkError, validate, dict(plan, external_url=f"{scheme}://{host}"))
+            for bind in ("192.0.2.1", "0.0.0.0", "2001:db8::1"):
+                bad = dict(internal, publish={"bind": bind, "port": 9000})
+                for item in (bad, _service(bind=bind, port=9000)):
+                    self.assertRaises(NetworkError, validate, _plan(
+                        item, external_url=f"{scheme}://portal.example:9000", **options))
+
+    def test_direct_modes_are_explicit_and_exclusive(self):
+        tls = {"certfile": "marker", "keyfile": "demo.key"}
+        http = _plan(_service(port=80), external_url="http://localhost", lan_http_acknowledged=True)
+        secure = _plan(_service(port=443), external_url="https://localhost", tls=tls)
+        for plan in (http, secure):
+            self.assertRaises(NetworkError, validate, dict(plan, trusted_proxy="127.0.0.1"))
+            self.assertRaises(NetworkError, validate, dict(plan, tls=tls, lan_http_acknowledged=True))
+            self.assertRaises(NetworkError, validate, {k: v for k, v in plan.items() if k != "external_url"})
+        for value in (False, None, 1, "true", []):
+            self.assertRaises(NetworkError, validate, dict(http, lan_http_acknowledged=value))
+        for bad in (None, {}, {"certfile": "marker"}, dict(tls, password="marker"),
+                    dict(tls, keyfile=False), dict(tls, keyfile=" "), dict(tls, certfile="marker\0")):
+            with self.assertRaises(NetworkError) as error:
+                validate(dict(secure, tls=bad))
+            self.assertNotIn("marker", str(error.exception))
+        self.assertRaises(NetworkError, validate, dict(http, external_url="https://localhost:80"))
+        self.assertRaises(NetworkError, validate, dict(secure, external_url="http://localhost:443"))
+
     def test_direct_proxy_pair(self):
         for bind, peer in (("::1", "::1"), ("10.0.0.1", "10.0.0.2"), ("fd00::1", "fd00::2")):
             plan = _plan(_service(bind=bind), trusted_proxy=peer,

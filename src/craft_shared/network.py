@@ -17,7 +17,7 @@ _PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in (
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,62}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _URL = re.compile(
-    r"https://(\[[0-9a-f:]+\]|[a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?"
+    r"(https?)://(\[[0-9a-f:]+\]|[a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?"
     r"((?:/[a-z0-9._~-]+)*/?)", re.ASCII | re.IGNORECASE,
 )
 
@@ -51,24 +51,40 @@ def _ip(value, label):
     return ip
 
 
-def _external(value):
+def _external(value, scheme="https", endpoint=None):
     match = _URL.fullmatch(value) if type(value) is str else None
-    if not match:
-        raise NetworkError("portal: invalid URL. Use HTTPS with a host and optional base path.")
-    host, port, path = match.groups()
+    if not match or match[1].lower() != scheme:
+        raise NetworkError(f"portal: invalid URL. Use an {scheme.upper()} URL for this mode.")
+    _, host, port, path = match.groups()
+    address = None
     host = host.lower()
     if host.startswith("["):
-        host = f"[{_ip(host[1:-1], 'portal')}]"
+        address = _ip(host[1:-1], "portal")
+        host = f"[{address}]"
     elif re.fullmatch(r"[0-9]+|0x[0-9a-f]+", host.rsplit(".", 1)[-1]):
-        host = str(_ip(host, "portal"))
+        address = _ip(host, "portal")
+        host = str(address)
     elif not all(_LABEL.fullmatch(part) for part in host.split(".")):
         raise NetworkError("portal: invalid host. Use a DNS name or unicast IP.")
     if port and int(port) > 65535:
         raise NetworkError("portal: invalid external port. Choose a port from 1 to 65535.")
     if any(part in (".", "..") for part in path.split("/")):
         raise NetworkError("portal: unsafe path. Remove relative path segments.")
-    suffix = f":{port}" if port and port != "443" else ""
-    return f"https://{host}{suffix}{path.rstrip('/')}"
+    default = "443" if scheme == "https" else "80"
+    if endpoint is not None:
+        bind = ipaddress.ip_address(endpoint["bind"])
+        if int(port or default) != endpoint["port"] or path.strip("/"):
+            raise NetworkError("portal: use the direct endpoint port without a base path.")
+        if address is not None:
+            valid = address == bind
+        elif host == "localhost":
+            valid = bind.is_loopback
+        else:
+            valid = scheme == "https" or not bind.is_loopback
+        if not valid:
+            raise NetworkError("portal: incompatible host. Use the direct endpoint address.")
+    suffix = f":{port}" if port and port != default else ""
+    return f"{scheme}://{host}{suffix}{path.rstrip('/')}"
 
 
 def _label(index, service):
@@ -92,7 +108,8 @@ def _endpoint(data, label, network, occupied, allow_private):
 
 def validate(config: dict) -> dict:
     """Return a fresh normalized plan with exactly the supplied schema keys."""
-    _fields(config, ("schema", "services"), ("external_url", "trusted_proxy", "modules"))
+    _fields(config, ("schema", "services"),
+            ("external_url", "trusted_proxy", "modules", "tls", "lan_http_acknowledged"))
     if type(config["schema"]) is not int or config["schema"] != 1:
         raise NetworkError("configuration: unsupported schema. Use version 1.")
     if type(config["services"]) is not list:
@@ -107,9 +124,22 @@ def validate(config: dict) -> dict:
         result["modules"] = list(modules)
 
     proxy = None
-    if "external_url" in config or "trusted_proxy" in config:
-        if not {"external_url", "trusted_proxy"} <= config.keys():
-            raise NetworkError("portal: incomplete proxy settings. Supply both URL and proxy IP.")
+    modes = config.keys() & {"trusted_proxy", "tls", "lan_http_acknowledged"}
+    if len(modes) != int("external_url" in config):
+        raise NetworkError("portal: supply the URL and exactly one access mode together.")
+    direct = "tls" in modes or "lan_http_acknowledged" in modes
+    if "tls" in modes:
+        tls = config["tls"]
+        _fields(tls, ("certfile", "keyfile"), label="portal TLS")
+        if any(type(path) is not str or not path.strip() or not path.isprintable()
+               for path in tls.values()):
+            raise NetworkError("portal: supply certificate and key file paths.")
+        result["tls"] = dict(tls)
+    elif "lan_http_acknowledged" in modes:
+        if config["lan_http_acknowledged"] is not True:
+            raise NetworkError("portal: explicit acknowledgement is required for LAN HTTP.")
+        result["lan_http_acknowledged"] = True
+    elif "trusted_proxy" in modes:
         result["external_url"] = _external(config["external_url"])
         proxy = _ip(config["trusted_proxy"], "portal")
         result["trusted_proxy"] = str(proxy)
@@ -125,7 +155,7 @@ def validate(config: dict) -> dict:
         label = _label(index, item)
         portal = item["name"] == "portal"
         isolated = network != "host"
-        ip = _endpoint(item, label, network, occupied, isolated or (portal and proxy is not None))
+        ip = _endpoint(item, label, network, occupied, isolated or (portal and bool(modes)))
         if portal and proxy is not None and not isolated:
             if (proxy.version != ip.version or proxy.is_loopback != ip.is_loopback
                     or (proxy == ip and not ip.is_loopback)):
@@ -137,8 +167,12 @@ def validate(config: dict) -> dict:
                 raise NetworkError(f"{label}: host service. Remove the publication.")
             publish = item["publish"]
             _fields(publish, ("bind", "port"), label=label)
-            address = _endpoint(publish, label, "host", occupied, False)
+            address = _endpoint(publish, label, "host", occupied, portal and direct)
             service["publish"] = dict(publish, bind=str(address))
+        if portal and direct:
+            scheme = "https" if "tls" in modes else "http"
+            result["external_url"] = _external(config["external_url"], scheme,
+                                               service.get("publish", service))
         result["services"].append(service)
     if "portal" not in names:
         raise NetworkError("configuration: missing portal. Define one portal service.")
