@@ -192,6 +192,182 @@ class SchedulerTests(unittest.TestCase):
                 future.result(5)
         self.assertEqual(order, ["i1", "i2", "i3", "b1", "i4", "i5", "b2"])
 
+    def test_checkpoint_resumes_same_attempt_after_bounded_interactive_priority(self):
+        governor = Governor()
+        ready = Event()
+        checkpoint = Event()
+        order = []
+        decision = []
+
+        def run_background():
+            def authorize():
+                decision.append("admitted")
+                return len(decision) == 1
+
+            with slot(governor, "running", "background", admission(authorize)) as lease:
+                order.append("first chunk")
+                lease.record(model_seconds=1.0, retry=False)
+                ready.set()
+                self.assertTrue(checkpoint.wait(3))
+                lease.checkpoint()
+                order.append("second chunk")
+
+        def run_queued(key, kind):
+            with slot(governor, key, kind):
+                order.append(key)
+
+        with ThreadPoolExecutor(7) as pool:
+            running = pool.submit(run_background)
+            queued = []
+            try:
+                self.assertTrue(ready.wait(3))
+                for key in ("older", "i1", "i2", "i3", "i4", "i5"):
+                    kind = "background" if key == "older" else "interactive"
+                    queued.append(pool.submit(run_queued, key, kind))
+                    self.wait_for_queue(governor, key)
+            finally:
+                checkpoint.set()
+            running.result(3)
+            for worker in queued:
+                worker.result(3)
+        self.assertEqual(order, ["first chunk", "i1", "i2", "i3", "older",
+                                 "i4", "i5", "second chunk"])
+        self.assertEqual(decision, ["admitted"])
+        rows = [row for row in governor.history if row.attempt_id == "running"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0].model_seconds, rows[0].retry), (1.0, False))
+        self.assertEqual(governor.active, 0)
+        self.assertEqual(governor.pending, ())
+
+    def test_checkpoint_accounts_for_pause_and_keeps_scope_at_zero_capacity(self):
+        governor = Governor(min_capacity=0)
+        permitted = Event()
+        permitted.set()
+        time_now = [0.0]
+        effects = []
+
+        def run_interactive():
+            with slot(governor, "interactive"):
+                time_now[0] = 4.0
+                governor.set_capacity(0)
+                permitted.clear()
+
+        with (patch("craft_shared.governor.monotonic", lambda: time_now[0]),
+              RequestScope() as scope, ThreadPoolExecutor(2) as pool):
+            self.assertTrue(permitted.is_set())  # Caller retains these approved inputs.
+
+            def background():
+                with slot(governor, "running", "background", scope.guard(allow)) as lease:
+                    time_now[0] = 2.0
+                    queued = pool.submit(run_interactive)
+                    self.wait_for_queue(governor, "interactive")
+                    lease.checkpoint()
+                    queued.result(3)
+                    effects.append("resumed")
+                    time_now[0] = 10.0
+
+            future = pool.submit(background)
+            deadline = monotonic() + 3
+            try:
+                while governor.capacity:
+                    if monotonic() >= deadline:
+                        self.fail("Capacity did not pause")
+                    sleep(0.001)
+                self.wait_for_queue(governor, "running")
+                self.assertEqual(effects, [])
+                self.assertEqual(governor.active, 0)
+                time_now[0] = 7.0
+            finally:
+                governor.set_capacity(1)
+            future.result(3)
+            with self.assertRaises(PermissionError), slot(
+                    governor, "next", allowed=admission(permitted.is_set)):
+                self.fail("A new request used the original admission")
+        self.assertEqual(effects, ["resumed"])
+        row = next(row for row in governor.history if row.attempt_id == "running")
+        self.assertEqual((row.queue_seconds, row.run_seconds), (5.0, 5.0))
+        self.assertEqual(governor.active, 0)
+        self.assertEqual(governor.pending, ())
+
+    def test_checkpoint_rechecks_live_guard_and_wakes_on_cancellation(self):
+        for action, error in (("route", PermissionError),
+                              ("scope", CancelledError),
+                              ("attempt", CancelledError),
+                              ("closed", PermissionError)):
+            with self.subTest(action=action), RequestScope() as scope:
+                governor = Governor()
+                permitted = Event()
+                permitted.set()
+                active = Event()
+                release = Event()
+
+                def interactive():
+                    with slot(governor, "interactive"):
+                        active.set()
+                        self.assertTrue(release.wait(5))
+
+                def background(pool):
+                    with slot(governor, "running", "background", scope.guard(permitted.is_set)) as lease:
+                        pool.submit(interactive)
+                        self.wait_for_queue(governor, "interactive")
+                        lease.checkpoint()
+                        self.fail("Invalidated work resumed")
+
+                with ThreadPoolExecutor(2) as pool:
+                    future = pool.submit(background, pool)
+                    try:
+                        self.assertTrue(active.wait(3))
+                        self.assertEqual(governor.pending, ("running",))
+                        if action == "route":
+                            permitted.clear()
+                            release.set()
+                        elif action == "scope":
+                            scope.cancel()
+                        elif action == "attempt":
+                            self.assertTrue(governor.cancel("running"))
+                        else:
+                            scope.close()
+                        with self.assertRaises(error):
+                            future.result(3)
+                        self.assertEqual(governor.pending, ())
+                        if action != "route":
+                            self.assertEqual(governor.active, 1)
+                    finally:
+                        release.set()
+                self.assertEqual(governor.active, 0)
+                self.assertEqual(len(governor.history), 2)
+
+    def test_checkpoint_keeps_capacity_when_it_cannot_help_interactive_work(self):
+        governor = Governor(2)
+        with slot(governor, "running", "background") as lease:
+            lease.checkpoint()
+            self.assertEqual(governor.active, 1)
+
+        class Adapter(Governor):
+            pass
+
+        for governor in (Governor(0, min_capacity=0, max_capacity=1), Adapter()):
+            with self.subTest(governor=type(governor), capacity=governor.capacity):
+                governor.set_capacity(1)
+                with slot(governor, "running", "background") as lease:
+                    if type(governor) is Governor:
+                        governor.set_capacity(0)
+                    with ThreadPoolExecutor(1) as pool:
+                        def interactive():
+                            with slot(governor, "queued"):
+                                pass
+
+                        queued = pool.submit(interactive)
+                        self.wait_for_queue(governor, "queued")
+                        try:
+                            lease.checkpoint()
+                            self.assertEqual(governor.pending, ("queued",))
+                        finally:
+                            governor.set_capacity(1)
+                            governor.cancel("queued")
+                        with self.assertRaises(CancelledError):
+                            queued.result(3)
+
     def test_revocation_and_cancel_in_queue_run_no_work(self):
         governor = Governor()
         permitted = Event()

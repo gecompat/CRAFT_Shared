@@ -38,6 +38,23 @@ assert governor.capacity == 2
 
 Call `set_capacity` from trusted application code after applying the operator's policy. Values outside the configured bounds raise `ValueError` and leave the current limit in effect. After a decrease, `active` may temporarily exceed `capacity`. The governor makes no new grants until active leases fall below the limit. Increasing the limit wakes queued workers and applies the usual FIFO and bounded interactive priority. Queued work keeps its original timeout and cancellation and admission checks. Callers must choose a timeout appropriate for each kind of work. An attempt that has timed out requires an explicit new attempt with a fresh ID.
 
+## Yield a local background slot
+
+Opt in with `lease.checkpoint()` between complete chunks of background work. At each checkpoint the worker must be able to stop using the shared resource and wait safely. Finish any in-flight call and release locks or transactions needed by other workers before calling it.
+
+```python
+with governor.slot(attempt_id, kind="background", allowed=scope.guard(live_route)) as lease:
+    for chunk in chunks:
+        lease.checkpoint()
+        process(chunk)
+```
+
+The local governor yields a slot when releasing it allows a queued interactive grant under the existing priority rules. The paused attempt joins the end of the background queue and resumes in the same worker, on the same lease, once capacity is available. The next chunk runs once. The checkpoint otherwise checks the lease and returns immediately. Capacity at zero pauses queued grants, including resumption. A reduction that leaves more active workers than capacity still allows those workers to finish.
+
+The slot timeout bounds the initial wait. Once paused at a checkpoint, work waits for capacity, cancellation, or the end of its request scope. The caller can cancel work that should no longer wait. The live guard runs again before work resumes. The attempt has one history row, with the resumption wait counted in `queue_seconds` and excluded from `run_seconds`.
+
+Cooperative yielding applies to the process-local `Governor` itself. On interactive leases and on governor subclasses, including adapters with cross-process locks such as `SqlGovernor`, the checkpoint only checks the lease. Those adapters need a protocol of their own to release and reacquire external capacity safely.
+
 ## One authorization decision per request
 
 The application establishes identity, session, purpose, action, destination and the exact allowed revisions from one consistent data-store decision when work starts. Keep those inputs fixed through internal pauses and delivery. Later grants, expiry and revocation apply to the next independent request. A new search, retrieval of a previous result, retry after failure or restart needs fresh admission. A session, cache entry or queue position cannot stand in for admission.

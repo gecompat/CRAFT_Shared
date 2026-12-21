@@ -33,6 +33,7 @@ class Lease:
         self._admitted = False
         self._released = False
         self._cancelled = Event()
+        self._yield_slot: Callable[[], bool] | None = None
         self._model_seconds = self._cache_hit = self._retry = None
 
     def _active(self) -> None:
@@ -51,6 +52,12 @@ class Lease:
                 raise PermissionError("Access denied")
             self._admitted = True
         self._active()
+
+    def checkpoint(self) -> None:
+        """Check the lease and let eligible interactive work use a contested local slot."""
+        self.check()
+        if self._yield_slot is not None and self._yield_slot():
+            self.check()
 
     def record(self, *, cache_hit: bool | None = None, retry: bool | None = None,
                model_seconds: float | None = None) -> None:
@@ -164,6 +171,28 @@ class Governor:
             return background[0]
         return foreground[0]
 
+    def _wait_for_slot(self, attempt_id: str, kind: str, lease: Lease, *,
+                       started: float, timeout: float | None = None) -> float:
+        """Wait with the condition held and the attempt already in its queue."""
+        while True:
+            lease._active()
+            remaining = None if timeout is None else timeout - (monotonic() - started)
+            if ((remaining is None or timeout == 0 or remaining > 0)
+                    and len(self._running) < self._capacity
+                    and self._next() == attempt_id):
+                self._queues[kind].popleft()
+                self._running.add(attempt_id)
+                if kind == "interactive" and self._queues["background"]:
+                    self._burst += 1
+                else:
+                    self._burst = 0
+                granted = monotonic()
+                self._condition.notify_all()
+                return granted
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("Slot wait expired")
+            self._condition.wait(remaining)
+
     @contextmanager
     def slot(self, attempt_id: str, *, kind: str, allowed: Callable[[], bool],
              timeout: float = 60) -> Iterator[Lease]:
@@ -178,7 +207,31 @@ class Governor:
         queue = self._queues[kind]
         started = monotonic()
         granted = entered = None
+        paused_seconds = 0.0
         outcome = "failed"
+
+        def yield_slot() -> bool:
+            nonlocal paused_seconds
+            with self._condition:
+                lease._active()
+                if (len(self._running) != self._capacity
+                        or not self._queues["interactive"] or self._burst >= 3):
+                    return False
+                paused = monotonic()
+                self._running.remove(attempt_id)
+                queue.append(attempt_id)
+                # Pending IDs reflect this new queue arrival.
+                self._leases[attempt_id] = self._leases.pop(attempt_id)
+                self._condition.notify_all()
+                try:
+                    resumed = self._wait_for_slot(attempt_id, kind, lease, started=paused)
+                except BaseException:
+                    lease._released = True
+                    paused_seconds += monotonic() - paused
+                    raise
+                paused_seconds += resumed - paused
+                return True
+
         with self._condition:
             if attempt_id in self._seen:
                 raise ValueError("Reused attempt ID")
@@ -187,30 +240,20 @@ class Governor:
             queue.append(attempt_id)
         try:
             watch = lease._scope._watch(self._condition) if lease._scope else nullcontext()
-            with watch, self._condition:
-                while True:
-                    lease._active()
-                    remaining = timeout - (monotonic() - started)
-                    if ((timeout == 0 or remaining > 0)
-                            and len(self._running) < self._capacity
-                            and self._next() == attempt_id):
-                        queue.popleft()
-                        self._running.add(attempt_id)
-                        if kind == "interactive" and self._queues["background"]:
-                            self._burst += 1
-                        else:
-                            self._burst = 0
-                        granted = monotonic()
-                        self._condition.notify_all()
-                        break
-                    if remaining <= 0:
+            with watch:
+                with self._condition:
+                    try:
+                        granted = self._wait_for_slot(
+                            attempt_id, kind, lease, started=started, timeout=timeout)
+                    except TimeoutError:
                         outcome = "timed_out"
-                        raise TimeoutError("Slot wait expired")
-                    self._condition.wait(remaining)
-            lease.check()
-            entered = monotonic()
-            yield lease
-            lease._active()
+                        raise
+                lease.check()
+                if type(self) is Governor and kind == "background":
+                    lease._yield_slot = yield_slot
+                entered = monotonic()
+                yield lease
+                lease._active()
             outcome = "completed"
         except CancelledError:
             outcome = "cancelled"
@@ -230,11 +273,12 @@ class Governor:
                 self._running.discard(attempt_id)
                 lease._released = True
                 lease._allowed = lease._scope = None
+                lease._yield_slot = None
                 del self._leases[attempt_id]
                 self._history.append(Timing(
                     attempt_id, kind, outcome,
-                    (ended if granted is None else granted) - started,
-                    None if entered is None else ended - entered,
+                    (ended if granted is None else granted) - started + paused_seconds,
+                    None if entered is None else ended - entered - paused_seconds,
                     lease._model_seconds, lease._cache_hit, lease._retry,
                 ))
                 self._condition.notify_all()
