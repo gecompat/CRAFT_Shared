@@ -33,6 +33,7 @@ class Lease:
         self._admitted = False
         self._released = False
         self._cancelled = Event()
+        self._verify_claim: Callable[[], None] | None = None
         self._yield_slot: Callable[[], bool] | None = None
         self._model_seconds = self._cache_hit = self._retry = None
 
@@ -47,6 +48,8 @@ class Lease:
     def check(self) -> None:
         """Admit once. A bound route remains subject to live delivery checks."""
         self._active()
+        if self._verify_claim is not None:
+            self._verify_claim()
         if not self._admitted or not isinstance(self._allowed, _Admission):
             if self._allowed() is not True:
                 raise PermissionError("Access denied")

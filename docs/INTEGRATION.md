@@ -19,7 +19,7 @@ The test run should end with `OK`. When installing both repositories, follow the
 - `craft_shared.documents.extract_pdf` takes PDF bytes and a caller-owned OCR cache. Native text takes precedence. Raster-only pages use Tesseract 5 with German language data. Keep caches isolated by trust domain and invalidate them when the OCR engine or language files change. The pilot treats one page as the evidence unit and the first line of the document as optional scan context.
 - `craft_shared.embeddings.Embedder` uses CPU inference from a supplied local directory. It expects the ONNX export and tokenizer of multilingual-e5-small. The caller verifies the artifact hashes. Inputs are limited to 512 tokens. The short pilot fixtures fit within that limit. Split longer evidence before use. Profile B is a coordinate permutation for compatibility testing, not a second model family.
 - `policy` resolves individual configured steps within all applicable restrictions. The credential adapter is an in-memory test fixture. It is not a secrets manager.
-- `governor.Governor` queues local work with cooperative cancellation and admission checks. Use a single shared instance within a process. A separate authority must enforce capacity across processes.
+- `governor.Governor` queues local work with cooperative cancellation and admission checks. Use a single shared instance within a process. `distributed.DistributedGovernor` combines queues across processes through one SQL Server authority.
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
@@ -53,7 +53,47 @@ The local governor yields a slot when releasing it allows a queued interactive g
 
 The slot timeout bounds the initial wait. Once paused at a checkpoint, work waits for capacity, cancellation, or the end of its request scope. The caller can cancel work that should no longer wait. The live guard runs again before work resumes. The attempt has one history row, with the resumption wait counted in `queue_seconds` and excluded from `run_seconds`.
 
-Cooperative yielding applies to the process-local `Governor` itself. On interactive leases and on governor subclasses, including adapters with cross-process locks such as `SqlGovernor`, the checkpoint only checks the lease. Those adapters need a protocol of their own to release and reacquire external capacity safely.
+Cooperative yielding applies to the process-local `Governor` itself. On interactive leases and on local governor subclasses, including CRAFT's legacy `SqlGovernor`, the checkpoint only checks the lease.
+
+## Coordinate a shared model pool through SQL Server
+
+Use the [pool schema](resource_pool.sql) in one authorized SQL Server database. The operator provisions one row per physical pool with the capacity bounds and an empty queue. The following example permits pausing admission and increasing capacity to two.
+
+```sql
+INSERT INTO dbo.craft_resource_pool (pool_id, state)
+VALUES ('model', N'{"attempts":{},"burst":0,"capacity":1,"max":2,"min":0,"next":0,"version":1}');
+```
+
+```python
+from craft_shared.distributed import DistributedGovernor, SqlPool
+
+governor = DistributedGovernor(SqlPool(connect_authority, "model", verify=verify_authority))
+with governor.slot(attempt_id, kind="background", allowed=scope.guard(live_route)) as lease:
+    for chunk in chunks:
+        lease.checkpoint()
+        process(chunk)
+```
+
+Provide a factory returning fresh transactional `pymssql` connections with finite login and query timeouts. The optional verification callback receives the cursor and checks the authority identity. Each state transition uses a transaction-owned application lock scoped to the selected pool in that database. All participants must use the same authority and pool ID for that physical capacity. Limit direct table changes to approved provisioning and maintenance, and grant routine workers only the permissions their coordination calls need. Keep attempt IDs opaque, ASCII and globally unique within a pool. They are reserved in an indexed table, while only live claims are stored in the scheduling state. Use a planned maintenance window to rotate an obsolete pool after draining or fencing all its workers and retiring its ID. Reusing the ID resets the duplicate-attempt guard.
+
+A background checkpoint yields to waiting eligible searches when they need capacity. A background grant is eligible after at most three priority grants while it is waiting. The same worker resumes with the same lease and its current route guard is checked before work continues. Keep checkpoints outside in-flight work, transactions and locks other workers need. The application owns the durability of chunk effects and idempotence of any separate retries. A live guard can also deny delivery after an external route policy change. The admission decision for an already admitted request remains pinned according to the request contract below.
+
+`cancel(attempt_id)` updates the shared authority. Queued work observes the cancellation on its next poll. Running work observes it at `lease.check()`, `lease.checkpoint()` or when it exits. A running claim remains occupied until the worker has ended physical use. `set_capacity()` changes the shared admission limit. A decrease stops grants until capacity is available and lets background workers yield excess claims at a checkpoint. Stale waiting claims expire after 30 seconds without a heartbeat. There is no expiry for running claims. After a lost worker or an unconfirmed release, the operator must establish that the specific worker and the external operation it started can no longer use capacity. Only then call `reconcile_stopped(attempt_id, confirm_stopped=...)` from trusted code. The scheduler does not restart abandoned work.
+
+The local cross-process test uses an isolated SQLite fixture and starts independent worker processes. For a SQL Server check, run the same suite with `CRAFT_TEST_SQL_POOL=1` after applying the schema to a disposable database. Supply `CRAFT_TEST_SQL_SERVER`, `CRAFT_TEST_SQL_DATABASE`, `CRAFT_TEST_SQL_USER` and `CRAFT_TEST_SQL_PASSWORD` through the test environment.
+
+```sh
+python -B -m unittest discover -s tests -p test_distributed.py
+```
+
+For the two-host check, use a unique synthetic pool ID and the same SQL test database on both hosts. Run setup and background on the first host. When the background reports it has acquired capacity, run foreground on the second host. The foreground must observe a paused import and the import must resume after the foreground exits. Each worker reports queue and running times by class. After both exit, run cleanup against the same authority. Each command also accepts `--factory module:factory` for a test connection factory provided outside the repository.
+
+```sh
+python -B tests/resource_pool_hosts.py setup test_example
+python -B tests/resource_pool_hosts.py background test_example
+python -B tests/resource_pool_hosts.py foreground test_example
+python -B tests/resource_pool_hosts.py cleanup test_example
+```
 
 ## One authorization decision per request
 
