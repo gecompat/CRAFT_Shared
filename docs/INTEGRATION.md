@@ -99,7 +99,7 @@ python -B tests/resource_pool_hosts.py cleanup test_example
 
 ## Adapt and share physical capacity
 
-Create one `ResourcePool` per physical resource in its owning supervisor. Map every service that uses that resource to the same pool. For an exclusive device, configure one slot even when several services can use it. A broker can choose a destination. The owning supervisor admits and releases the actual lease. Keep one authority for each physical resource across callers. Separate supervisors cannot coordinate by creating matching in-memory pools.
+Map every service that uses a physical resource to the same pool. For an exclusive device, configure one slot even when several services can use it. A broker can choose a destination. The authority that owns the physical pool admits and releases the actual lease. The default `ResourcePool` uses memory within one supervisor. Use a shared authority when separate supervisors compete for the same resource.
 
 ```python
 from craft_shared.resources import ResourceHost, ResourcePool
@@ -123,6 +123,36 @@ Feed each pool with the caller's current estimate of foreign load in slot equiva
 The optional native callback receives the adjusted slot limit. It must return only after applying the corresponding control to owned resources, and report unavailability with `WorkerLimitsUnavailable` or `OSError`. Internal admission stays in force in either case. The returned decision reports whether the native control applied, and the next update tries it again. Keep workloads that require a native limit disabled while that control is unavailable. Use [native worker groups](#enforce-limits-on-local-worker-processes) for applicable process-tree limits. A one-slot pool coordinates admitted use of a device and requires callers to hold the lease for the full execution. Hardware access controls, broker transport and device identity verification belong to the caller.
 
 Run the resource tests through `python -B -m unittest discover -s tests -p test_resources.py` from the environment used for the local checks. The native worker probe accepts `-k native_resource_budget` to verify native startup, simulated loss of the optional control, internal admission and recovery on the current platform.
+
+### Use SQL admission for an adaptive pool
+
+Opt in with `ResourcePool(..., distributed=governor)`. Provision the pool through the [existing SQL schema](resource_pool.sql). In the row's version 1 JSON, set `min` to zero, `max` to the configured slots less the reserve, and `capacity_controller` to the designated controller ID.
+
+```sql
+INSERT INTO dbo.craft_resource_pool (pool_id, state)
+VALUES ('adaptive_model', N'{"attempts":{},"burst":0,"capacity":1,"capacity_controller":"controller-1","max":2,"min":0,"next":0,"version":1}');
+```
+
+```python
+from craft_shared.distributed import DistributedGovernor, SqlPool
+from craft_shared.resources import ResourcePool
+
+authority = SqlPool(connect_authority, "adaptive_model", verify=verify_authority)
+worker_pool = ResourcePool(2, distributed=DistributedGovernor(authority))
+
+# In the designated controller process, use the same authority and pool ID.
+controller = DistributedGovernor(authority, capacity_controller="controller-1")
+controller_pool = ResourcePool(2, distributed=controller)
+controller_pool.update_load(foreign_slots=1)
+```
+
+Give the controller assignment to one active controller through trusted caller configuration. Both `update_load()` and `set_capacity()` check the assignment at the SQL write. The ID is a readable coordination value and supplies no authentication. The caller authenticates participants and restricts direct database writes. Keep older capacity writers out of controlled pools. Existing rows without the assignment keep their previous direct `set_capacity()` behavior. The adaptive interface requires an assignment.
+
+For distributed offers, supply `ResourceHost.slot(..., source=source, live_route=check_route)`. That callback must read a current sharing decision visible to all supervisors and fail closed when it is unavailable. Shared checks it while waiting, at admission, at worker checkpoints and before normal exit. The caller continues to own request admission and delivery. A SQL failure propagates through the adaptive interface. Running claims stay occupied until release is confirmed or an operator fences the worker and any external work. Apply any required native process limits separately in each worker.
+
+Use the Shared governor shown above. Application adapters that override `slot()` must support the live route callback and preserve their existing resource guards when they adopt this interface.
+
+The [distributed tests](../tests/test_distributed.py) cover the adaptive path with independent processes. The default SQLite fixture exercises scheduling and fault handling. Enable the SQL Server test mode above to verify the SQL authority as well.
 
 ## Enforce limits on local worker processes
 

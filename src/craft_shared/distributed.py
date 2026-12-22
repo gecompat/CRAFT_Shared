@@ -111,12 +111,19 @@ class DistributedGovernor:
     leaves a running claim occupied until explicit reconciliation.
     """
 
-    def __init__(self, pool: SqlPool, *, poll_seconds: float = 0.1):
+    def __init__(self, pool: SqlPool, *, poll_seconds: float = 0.1,
+                 capacity_controller: str | None = None):
         if (type(poll_seconds) not in (int, float) or not isfinite(poll_seconds)
                 or not 0.01 <= poll_seconds <= 1):
             raise ValueError("Expected a polling interval from 0.01 to 1 seconds")
+        if capacity_controller is not None and (
+            not isinstance(capacity_controller, str)
+            or not re.fullmatch(r"[!-~]{1,160}", capacity_controller)
+        ):
+            raise ValueError("Invalid capacity controller ID")
         self._pool = pool
         self._poll = poll_seconds
+        self._capacity_controller = capacity_controller
         self._condition = Condition()
         self._history: list[Timing] = []
 
@@ -145,7 +152,31 @@ class DistributedGovernor:
             return state["capacity"]
 
     def set_capacity(self, capacity: int) -> None:
+        """Set capacity within the row's bounds and controller assignment."""
+        self._set_capacity(capacity)
+
+    @staticmethod
+    def _check_adaptive_pool(state, maximum):
+        controller = state.get("capacity_controller")
+        if not isinstance(controller, str) or not re.fullmatch(r"[!-~]{1,160}", controller):
+            raise ValueError("Adaptive SQL capacity requires a provisioned controller ID")
+        if state["min"] != 0 or state["max"] != maximum:
+            raise ValueError("Adaptive pool bounds must match the provisioned SQL pool")
+        if type(state["capacity"]) is not int or not 0 <= state["capacity"] <= maximum:
+            raise ValueError("Adaptive pool capacity is outside its provisioned bounds")
+
+    def _validate_adaptive_pool(self, maximum):
         with self._pool.transaction() as (state, _, _register):
+            self._check_adaptive_pool(state, maximum)
+
+    def _set_capacity(self, capacity, *, adaptive_maximum=None):
+        with self._pool.transaction() as (state, _, _register):
+            if adaptive_maximum is not None:
+                self._check_adaptive_pool(state, adaptive_maximum)
+            if "capacity_controller" in state or self._capacity_controller is not None:
+                controller = state.get("capacity_controller")
+                if controller is None or controller != self._capacity_controller:
+                    raise PermissionError("Only the assigned capacity controller may change the pool")
             if type(capacity) is not int or not state["min"] <= capacity <= state["max"]:
                 raise ValueError("Capacity is outside the configured bounds")
             state["capacity"] = capacity
@@ -182,6 +213,7 @@ class DistributedGovernor:
     def _wait(self, lease, attempt_id, owner, *, deadline=None, immediate=False):
         while True:
             lease._active()
+            lease._check_live_route()
             with self._pool.transaction() as (state, now, _register):
                 queues = _queues(state, now)
                 entry = self._entry(state, attempt_id, owner)
@@ -209,14 +241,16 @@ class DistributedGovernor:
 
     @contextmanager
     def slot(self, attempt_id: str, *, kind: str, allowed: Callable[[], bool],
-             timeout: float = 60) -> Iterator[Lease]:
+             timeout: float = 60, live_route: Callable[[], bool] | None = None) -> Iterator[Lease]:
         if not isinstance(attempt_id, str) or not re.fullmatch(r"[!-~]{1,160}", attempt_id):
             raise ValueError("Expected a printable ASCII attempt ID of at most 160 characters")
         if kind not in ("interactive", "background") or not callable(allowed):
             raise ValueError("Invalid scheduling class or guard")
+        if live_route is not None and not callable(live_route):
+            raise ValueError("Invalid live route guard")
         if type(timeout) not in (int, float) or not 0 <= timeout <= TIMEOUT_MAX:
             raise ValueError("Invalid timeout")
-        lease = Lease(allowed)
+        lease = Lease(allowed, live_route)
         owner = uuid4().hex
         started = monotonic()
         granted = entered = None
@@ -303,6 +337,7 @@ class DistributedGovernor:
                     lease._scope.cancel()
                 lease._released = True
                 lease._allowed = lease._scope = None
+                lease._live_route = None
                 lease._yield_slot = lease._verify_claim = None
                 with self._condition:
                     self._history.append(Timing(

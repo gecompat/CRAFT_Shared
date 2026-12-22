@@ -5,7 +5,7 @@
 - The library provides document extraction, page-aware text processing and policy-constrained model selection. The [README example](../README.md#try-a-phrase-across-two-lines) demonstrates phrase matching across lines and its behavior at an omitted block. The [integration guide](INTEGRATION.md) describes the library contract and local checks.
 - Consumers can [adjust local capacity](INTEGRATION.md#adjust-local-worker-capacity), yield background work at completed chunks and use [SQL-backed coordination](INTEGRATION.md#coordinate-a-shared-model-pool-through-sql-server) when workers share a model pool. Consumers retain responsibility for request admission, document permissions and effects across retries.
 - The [native worker probes](INTEGRATION.md#enforce-limits-on-local-worker-processes) cover a Job Object on Windows and delegated cgroup v2 on Linux. These limit a local process tree. Each consumer qualifies its own runtime and operating environment.
-- Consumers can [adapt and share physical capacity](INTEGRATION.md#adapt-and-share-physical-capacity) within an owning supervisor. The contract covers service aliases, directional permission, temporary offer pauses, simulated load and optional native control. Hardware and application integration need separate verification.
+- Consumers can [adapt and share physical capacity](INTEGRATION.md#adapt-and-share-physical-capacity) within an owning supervisor or opt into one SQL authority across supervisors. The contract covers service aliases, directional permission, temporary offer pauses, adaptive load and one designated SQL capacity controller. Hardware and application integration need separate verification.
 
 ## Planned verification
 
