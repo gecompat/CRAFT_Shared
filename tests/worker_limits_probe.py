@@ -27,6 +27,7 @@ def _activate(scope_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id")
+    parser.add_argument("-k", help="Run matching unittest cases only")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9]{6,24}", args.run_id):
         parser.error("Use a unique lower-case alphanumeric run ID of 6 to 24 characters")
@@ -48,10 +49,11 @@ def main():
     with TemporaryDirectory(prefix="craft-workers-" + args.run_id + "-") as temporary:
         env.update(TEMP=temporary, TMP=temporary, TMPDIR=temporary)
         try:
-            result = subprocess.run(
-                [sys.executable, "-B", "-m", "unittest", "discover", "-v",
-                 "-s", "tests", "-p", "test_workers.py"], cwd=repo, env=env, check=False,
-            ).returncode
+            command = [sys.executable, "-B", "-m", "unittest", "discover", "-v",
+                       "-s", "tests", "-p", "test_workers.py"]
+            if args.k:
+                command.extend(("-k", args.k))
+            result = subprocess.run(command, cwd=repo, env=env, check=False).returncode
         finally:
             if scope is not None:
                 current = {item.name for item in scope.iterdir() if item.is_dir()}

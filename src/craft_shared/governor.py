@@ -27,8 +27,9 @@ class Timing:
 class Lease:
     """Owned by one worker. Call check between interruptible chunks of work."""
 
-    def __init__(self, allowed: Callable[[], bool]):
+    def __init__(self, allowed: Callable[[], bool], live_route: Callable[[], bool] | None = None):
         self._allowed = allowed
+        self._live_route = live_route
         self._scope = allowed.scope if isinstance(allowed, _BoundGuard) else None
         self._admitted = False
         self._released = False
@@ -52,11 +53,17 @@ class Lease:
         self._active()
         if self._verify_claim is not None:
             self._verify_claim()
+        self._check_live_route()
         if not self._admitted or not isinstance(self._allowed, _Admission):
             if self._allowed() is not True:
                 raise PermissionError("Access denied")
             self._admitted = True
+            self._check_live_route()
         self._active()
+
+    def _check_live_route(self) -> None:
+        if self._live_route is not None and self._live_route() is not True:
+            raise PermissionError("Resource route denied")
 
     def checkpoint(self) -> None:
         """Check the lease and let eligible interactive work use a contested local slot."""
@@ -116,16 +123,19 @@ class Governor:
     """
 
     def __init__(self, capacity: int = 1, *, min_capacity: int = 1,
-                 max_capacity: int | None = None):
+                 max_capacity: int | None = None, yield_on_reduction: bool = False):
         if max_capacity is None:
             max_capacity = capacity
         if (type(capacity) is not int or type(min_capacity) is not int
                 or type(max_capacity) is not int
                 or not 0 <= min_capacity <= capacity <= max_capacity):
             raise ValueError("Expected integer capacities with 0 <= minimum <= initial <= maximum")
+        if type(yield_on_reduction) is not bool:
+            raise ValueError("Expected an explicit reduction policy")
         self._min_capacity = min_capacity
         self._max_capacity = max_capacity
         self._capacity = capacity
+        self._yield_on_reduction = yield_on_reduction
         self._condition = Condition()
         self._queues = {"interactive": deque(), "background": deque()}
         self._leases: dict[str, Lease] = {}
@@ -227,15 +237,17 @@ class Governor:
 
     @contextmanager
     def slot(self, attempt_id: str, *, kind: str, allowed: Callable[[], bool],
-             timeout: float = 60) -> Iterator[Lease]:
+             timeout: float = 60, live_route: Callable[[], bool] | None = None) -> Iterator[Lease]:
         """Use admission(decide) for new work. All other guards remain live."""
         if not isinstance(attempt_id, str) or not attempt_id.strip():
             raise ValueError("Expected a nonempty attempt ID")
         if kind not in self._queues or not callable(allowed):
             raise ValueError("Invalid scheduling class or guard")
+        if live_route is not None and not callable(live_route):
+            raise ValueError("Invalid live route guard")
         if type(timeout) not in (int, float) or not 0 <= timeout <= TIMEOUT_MAX:
             raise ValueError("Invalid timeout")
-        lease = Lease(allowed)
+        lease = Lease(allowed, live_route)
         queue = self._queues[kind]
         started = monotonic()
         granted = entered = None
@@ -246,8 +258,11 @@ class Governor:
             nonlocal paused_seconds
             with self._condition:
                 lease._active()
-                if (len(self._running) != self._capacity
-                        or not self._queues["interactive"] or self._burst >= 3):
+                active = len(self._running)
+                contested = (active == self._capacity and self._queues["interactive"]
+                             and self._burst < 3)
+                reduced = self._yield_on_reduction and active > self._capacity
+                if not reduced and not contested:
                     return False
                 paused = monotonic()
                 self._running.remove(attempt_id)
@@ -306,6 +321,7 @@ class Governor:
                 self._running.discard(attempt_id)
                 lease._released = True
                 lease._allowed = lease._scope = None
+                lease._live_route = None
                 lease._yield_slot = None
                 del self._leases[attempt_id]
                 self._history.append(Timing(

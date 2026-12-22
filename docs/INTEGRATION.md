@@ -20,6 +20,7 @@ The test run should end with `OK`. When installing both repositories, follow the
 - `craft_shared.embeddings.Embedder` uses CPU inference from a supplied local directory. It expects the ONNX export and tokenizer of multilingual-e5-small. The caller verifies the artifact hashes. Inputs are limited to 512 tokens. The short pilot fixtures fit within that limit. Split longer evidence before use. Profile B is a coordinate permutation for compatibility testing, not a second model family.
 - `policy` resolves individual configured steps within all applicable restrictions. The credential adapter is an in-memory test fixture. It is not a secrets manager.
 - `governor.Governor` queues local work with cooperative cancellation and admission checks. Use a single shared instance within a process. `distributed.DistributedGovernor` combines queues across processes through one SQL Server authority.
+- `resources.ResourceHost` routes services through the physical pools owned by one supervisor and checks the caller's independent sharing decisions for each direction.
 - `workers.WorkerGroup` applies a native CPU and memory budget to a module's approved local worker commands.
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
@@ -95,6 +96,33 @@ python -B tests/resource_pool_hosts.py background test_example
 python -B tests/resource_pool_hosts.py foreground test_example
 python -B tests/resource_pool_hosts.py cleanup test_example
 ```
+
+## Adapt and share physical capacity
+
+Create one `ResourcePool` per physical resource in its owning supervisor. Map every service that uses that resource to the same pool. For an exclusive device, configure one slot even when several services can use it. A broker can choose a destination. The owning supervisor admits and releases the actual lease. Keep one authority for each physical resource across callers. Separate supervisors cannot coordinate by creating matching in-memory pools.
+
+```python
+from craft_shared.resources import ResourceHost, ResourcePool
+
+device = ResourcePool(1)
+serving = ResourceHost({"device": device}, {"search": "device", "embed": "device"})
+client = ResourceHost({}, {})
+serving.configure_sharing(offer=True, receive=False)
+client.configure_sharing(offer=False, receive=True)
+
+with serving.slot("embed", "example", kind="interactive", source=client,
+                  allowed=lambda: True):
+    print(device.governor.active)  # 1
+print(device.governor.active)      # 0
+```
+
+The application authenticates the source authority, authorizes the operation and evaluates any delegated pause duration before calling Shared. A remote request needs the source's receive permission and the destination's offer permission. Both default to disabled. A temporary `pause_offers()` affects the destination's offers. Local work and that host's ability to receive remain available subject to their own limits. After the pause, the current permission applies. Check the lease at safe boundaries. Shared checks the route at admission, at lease checks, and before returning normally from the slot. The original request admission decision follows its usual lifetime.
+
+Feed each pool with the caller's current estimate of foreign load in slot equivalents. `update_load()` subtracts foreign load and the configured reserve from the physical capacity, with a floor of zero. It immediately lowers the admission limit. A running background attempt can then give up capacity at its next completed chunk and resume under the same lease when capacity returns. The caller owns chunk effects. Existing indivisible work holds its lease until a safe transition or release.
+
+The optional native callback receives the adjusted slot limit. It must return only after applying the corresponding control to owned resources, and report unavailability with `WorkerLimitsUnavailable` or `OSError`. Internal admission stays in force in either case. The returned decision reports whether the native control applied, and the next update tries it again. Keep workloads that require a native limit disabled while that control is unavailable. Use [native worker groups](#enforce-limits-on-local-worker-processes) for applicable process-tree limits. A one-slot pool coordinates admitted use of a device and requires callers to hold the lease for the full execution. Hardware access controls, broker transport and device identity verification belong to the caller.
+
+Run the resource tests through `python -B -m unittest discover -s tests -p test_resources.py` from the environment used for the local checks. The native worker probe accepts `-k native_resource_budget` to verify native startup, simulated loss of the optional control, internal admission and recovery on the current platform.
 
 ## Enforce limits on local worker processes
 

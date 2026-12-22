@@ -1,6 +1,7 @@
 """Exercise native resource limits with synthetic local process trees."""
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ from time import monotonic, sleep
 from unittest import TestCase
 
 from craft_shared.governor import Governor, Lease
+from craft_shared.resources import CapacityDecision, ResourceHost, ResourcePool
 from craft_shared.workers import WorkerGroup, WorkerLimits, WorkerLimitsUnavailable
 
 
@@ -111,6 +113,45 @@ class WorkerLimitsTest(TestCase):
             if check and result:
                 raise subprocess.CalledProcessError(result, name)
             return result
+
+    def test_native_resource_budget_and_admission_fallback(self):
+        controls = ExitStack()
+        self.addCleanup(controls.close)
+        permitted = True
+        group = None
+
+        def apply(capacity):
+            nonlocal group
+            controls.close()
+            group = None
+            if not permitted:
+                raise PermissionError("Synthetic loss of native controller access")
+            group = controls.enter_context(WorkerGroup(
+                WorkerLimits(250 * capacity, 96 * _MIB), linux_root=_LINUX_ROOT,
+            ))
+
+        pool = ResourcePool(2, apply_optional_native_limit=apply)
+        target = ResourceHost({"device": pool}, {"work": "device"})
+        first = pool.update_load(0)
+        if not first.native_limit_active and not _REPORT:
+            self.skipTest("Native worker resource controls are unavailable")
+        self.assertEqual(first, CapacityDecision(2, True))
+        with target.slot("work", "native", kind="interactive", allowed=lambda: True) as lease:
+            self.assertEqual(group.run(lease, (*_PYTHON, "pass")), 0)
+        permitted = False
+        self.assertEqual(pool.update_load(1), CapacityDecision(1, False))
+        self.assertIsNone(group)
+        with target.slot("work", "internal", kind="interactive", allowed=lambda: True):
+            self.assertEqual(pool.governor.active, 1)
+            with self.assertRaises(TimeoutError), target.slot(
+                "work", "over-capacity", kind="interactive", allowed=lambda: True, timeout=0,
+            ):
+                self.fail("An optional controller outage overbooked internal capacity")
+        permitted = True
+        self.assertEqual(pool.update_load(0), CapacityDecision(2, True))
+        with target.slot("work", "recovered", kind="interactive", allowed=lambda: True) as lease:
+            self.assertEqual(group.run(lease, (*_PYTHON, "pass")), 0)
+        self.assertEqual(pool.governor.active, 0)
 
     def test_local_inference_requires_granted_native_boundary(self):
         prediction = self.root / "predictions"
