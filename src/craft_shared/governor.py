@@ -5,7 +5,7 @@ from concurrent.futures import CancelledError
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from math import isfinite
-from threading import Condition, Event, TIMEOUT_MAX
+from threading import Condition, Event, Lock, TIMEOUT_MAX
 from time import monotonic
 from typing import Callable, Iterator
 
@@ -33,6 +33,8 @@ class Lease:
         self._admitted = False
         self._released = False
         self._cancelled = Event()
+        self._worker_lock = Lock()
+        self._holds_slot = False
         self._verify_claim: Callable[[], None] | None = None
         self._yield_slot: Callable[[], bool] | None = None
         self._model_seconds = self._cache_hit = self._retry = None
@@ -58,9 +60,36 @@ class Lease:
 
     def checkpoint(self) -> None:
         """Check the lease and let eligible interactive work use a contested local slot."""
-        self.check()
-        if self._yield_slot is not None and self._yield_slot():
+        if not self._worker_lock.acquire(blocking=False):
+            raise RuntimeError("Wait for the local worker to stop before checkpointing")
+        try:
             self.check()
+            if self._yield_slot is not None and self._yield_slot():
+                self.check()
+        finally:
+            self._worker_lock.release()
+
+    @contextmanager
+    def _granted(self):
+        with self._worker_lock:
+            self._holds_slot = True
+        try:
+            yield
+        finally:
+            with self._worker_lock:
+                self._holds_slot = False
+
+    @contextmanager
+    def _worker_run(self):
+        if not self._worker_lock.acquire(blocking=False):
+            raise RuntimeError("This lease already has a local worker or checkpoint")
+        try:
+            if not self._holds_slot:
+                raise PermissionError("A granted slot is required for local execution")
+            self.check()
+            yield
+        finally:
+            self._worker_lock.release()
 
     def record(self, *, cache_hit: bool | None = None, retry: bool | None = None,
                model_seconds: float | None = None) -> None:
@@ -255,7 +284,8 @@ class Governor:
                 if type(self) is Governor and kind == "background":
                     lease._yield_slot = yield_slot
                 entered = monotonic()
-                yield lease
+                with lease._granted():
+                    yield lease
                 lease._active()
             outcome = "completed"
         except CancelledError:

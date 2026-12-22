@@ -268,7 +268,8 @@ class DistributedGovernor:
                 if kind == "background":
                     lease._yield_slot = yield_slot
                 entered = monotonic()
-                yield lease
+                with lease._granted():
+                    yield lease
                 lease.check()
             outcome = "completed"
         except CancelledError:

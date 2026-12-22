@@ -20,6 +20,7 @@ The test run should end with `OK`. When installing both repositories, follow the
 - `craft_shared.embeddings.Embedder` uses CPU inference from a supplied local directory. It expects the ONNX export and tokenizer of multilingual-e5-small. The caller verifies the artifact hashes. Inputs are limited to 512 tokens. The short pilot fixtures fit within that limit. Split longer evidence before use. Profile B is a coordinate permutation for compatibility testing, not a second model family.
 - `policy` resolves individual configured steps within all applicable restrictions. The credential adapter is an in-memory test fixture. It is not a secrets manager.
 - `governor.Governor` queues local work with cooperative cancellation and admission checks. Use a single shared instance within a process. `distributed.DistributedGovernor` combines queues across processes through one SQL Server authority.
+- `workers.WorkerGroup` applies a native CPU and memory budget to a module's approved local worker commands.
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
@@ -93,6 +94,50 @@ python -B tests/resource_pool_hosts.py setup test_example
 python -B tests/resource_pool_hosts.py background test_example
 python -B tests/resource_pool_hosts.py foreground test_example
 python -B tests/resource_pool_hosts.py cleanup test_example
+```
+
+## Enforce limits on local worker processes
+
+Keep one open `WorkerGroup` per module that shares a budget. Share the governor across modules that compete for the same execution capacity. Start every associated worker through that group's `run()` method with a granted lease. A lease permits one live worker command at a time. Different leases can run concurrently in the same group under its aggregate limits. The caller owns module identity, routing, command approval and any policy for child execution.
+
+```python
+import sys
+
+from craft_shared.governor import Governor
+from craft_shared.workers import WorkerGroup, WorkerLimits
+
+governor = Governor()
+# Set linux_root to the dedicated cgroup directory supplied by the caller on Linux.
+linux_root = None  # Windows uses a Job Object.
+with WorkerGroup(WorkerLimits(cpu_millicores=500, memory_bytes=128 * 1024**2),
+                 linux_root=linux_root) as module:
+    with governor.slot("example", kind="interactive", allowed=lambda: True) as lease:
+        status = module.run(lease, [sys.executable, "-IBS", "-c", "assert 2 + 2 == 4"])
+        if status:
+            raise RuntimeError(f"Local worker exited with status {status}")
+    print(module.usage)
+```
+
+The command starts only after the native limits are configured and the lease is checked. The supervisor checks the lease during execution and stops the owned process tree on cancellation, live denial or timeout. When the main worker exits, the supervisor also stops its remaining descendants before returning. Check exit status before publishing a result. Call `lease.checkpoint()` between completed background chunks to let interactive work use the slot. Apply and record chunk effects in the caller. Close the group after its calls have returned.
+
+- **Windows:** Nested Job Objects apply a hard CPU cycle cap and an aggregate memory commit limit. Windows expresses CPU rate as a share of the logical processors, rounded down to the supported precision. `usage` reports cumulative process CPU time and the OS peak job memory counter. The peak counter can include an allocation attempt that the OS rejected. Use the allocation result and process commit measurements to interpret that case.
+- **Linux:** Supply a dedicated, writable cgroup v2 subtree with CPU and memory enabled in its `cgroup.subtree_control` and delegation that permits moving the supervisor's children into it. The library creates its own cgroups, sets `cpu.max` and `memory.max`, disables swap in the module cgroup and uses `cgroup.kill` to stop process trees. `usage` reports cumulative CPU time and, where supported, peak charged memory. The owner of the delegated subtree must clean up its workers if the supervisor itself is lost.
+
+Failure to configure or attach the worker raises `WorkerLimitsUnavailable`. Keep the affected operation disabled until the required controls work. These budgets apply to trusted CPU workers and their descendants. Filesystem, network, GPU memory, external services and code running under other supervisors require their own controls. Keep workloads that require those controls disabled until the caller can enforce them.
+
+Run the bounded, synthetic native probe on Windows with a fresh run ID. Its local nearest-neighbor classifier uses synthetic examples and requires no model download or server access.
+
+```powershell
+python -B tests/worker_limits_probe.py example01
+```
+
+On Linux with a systemd user manager, run it in a temporary delegated scope without administrator rights. The probe verifies it is the only process in that scope before enabling controllers. After the probe, the scope's load state should be `not-found`.
+
+```sh
+run=example02
+systemd-run --user --scope --quiet --collect --unit="craft-workers-${run}.scope" \
+  -p Delegate=yes python3 -B tests/worker_limits_probe.py "$run"
+systemctl --user show --property=LoadState --value "craft-workers-${run}.scope"
 ```
 
 ## One authorization decision per request
