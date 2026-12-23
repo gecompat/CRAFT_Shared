@@ -16,6 +16,12 @@ Keep the library reusable across applications. The caller owns authorization, do
 - Keep OCR caches isolated across trust boundaries. Preserve reading order, page references and evidence boundaries. Never compare vectors from incompatible profiles.
 - Avoid dependencies on an application or optional module. Document changes to public interfaces and update the caller tests.
 
+## Error reporting
+
+- For new or changed behavior, give callers a safe error category, the affected library component and operation, and a message they can present to users. Use the same opaque reference in the user-facing message and the diagnostic record available to authorized operators. Record the cause when established and mark it as unknown when evidence is insufficient.
+- Explain what failed, what succeeded if work was partially completed, and what the user can safely do next. Keep public responses identical for hidden and missing objects. Keep credentials, user data, private paths, raw exceptions, and hints about inaccessible objects out of messages and diagnostics.
+- Test failure responses and diagnostic sink failures. Preserve a safe response when diagnostics are unavailable, and keep the original failure distinguishable. Use existing authorization and diagnostic facilities within their current permissions.
+
 ## Platform requirements
 
 Windows and Linux are equally required targets.
