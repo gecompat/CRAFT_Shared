@@ -9,9 +9,11 @@
 
 ## Planned support for capability discovery
 
-CRAFT Shared could provide reusable functions for exact lookup and semantic ranking over entries supplied by a caller, validation of versioned registry records, cost accounting and protocol message validation. Separate adapters could translate each integration's discovery and invocation messages into these common formats. Open interfaces and an SDK are under consideration.
+CRAFT Shared could provide reusable interfaces and validation for versioned capability, provider and runtime instance records. A capability describes the task and its contract. A provider identifies an implementation or adapter, and an instance describes its operating form and availability. Possible library functions include lookup and ranking over caller-supplied entries, protocol message validation, cost accounting and reusable compatibility checks for adapters. Open interfaces and an SDK are under consideration.
 
-The calling application would filter the candidate set before ranking, choose the capability and enforce cost, latency and delegation limits. The responsible module would retain control of its records, access decisions and approval of context for a particular audience. A registry match or a valid protocol message would confer no permission to share data or perform an action.
+The CRAFT base application owns integration policy, discovery scope, provider selection, authorization and execution decisions. Callers filter the candidate set before ranking, apply cost, latency and delegation limits, and authorize data transfer and actions in each direction. The responsible module retains control of its records, access decisions and approval of context for a particular audience. A registry match or a valid message confers no rights.
+
+For shared execution and resource planning, reuse the existing [coordination contracts](INTEGRATION.md#integration-boundary) for admission, cancellation, capacity and release where suitable. Shared can supply compatible contracts and verification helpers within those boundaries. Operators and consuming applications retain ownership of policy, service lifecycles and coordination authority. Each physical pool uses its designated authority, including when several supervisors share capacity.
 
 ## Planned verification
 
