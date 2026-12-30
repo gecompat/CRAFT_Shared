@@ -7,6 +7,12 @@
 - The [native worker probes](INTEGRATION.md#enforce-limits-on-local-worker-processes) cover a Job Object on Windows and delegated cgroup v2 on Linux. These limit a local process tree. Each consumer qualifies its own runtime and operating environment.
 - Consumers can [adapt and share physical capacity](INTEGRATION.md#adapt-and-share-physical-capacity) within an owning supervisor or opt into one SQL authority across supervisors. The contract covers service aliases, directional permission, temporary offer pauses, adaptive load and one designated SQL capacity controller. Hardware and application integration need separate verification.
 
+## Planned support for capability discovery
+
+CRAFT Shared could provide reusable functions for exact lookup and semantic ranking over entries supplied by a caller, validation of versioned registry records, cost accounting and protocol message validation. Separate adapters could translate each integration's discovery and invocation messages into these common formats. Open interfaces and an SDK are under consideration.
+
+The calling application would filter the candidate set before ranking, choose the capability and enforce cost, latency and delegation limits. The responsible module would retain control of its records, access decisions and approval of context for a particular audience. A registry match or a valid protocol message would confer no permission to share data or perform an action.
+
 ## Planned verification
 
 | Area | Work to verify | Dependencies |
