@@ -25,6 +25,14 @@ The test run should end with `OK`. When installing both repositories, follow the
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
+## Project visible spreadsheet literals
+
+`craft_shared.xlsx.project_visible_literals(source)` accepts already authorized, immutable XLSX bytes. It returns a `LiteralProjection` with `workbook` and `cells`. Each `LiteralCell` has the original `sheet_name`, numeric `sheet_id` and A1 `address`. An empty result has `workbook is None` and no coordinates. Keep the original identity and revision in the caller's request context, and recheck authorization at delivery and on reopening. Handle `XlsxProjectionError` using its safe message and reference. The caller can record that same reference with the component, operation and category in its authorized diagnostics.
+
+The supported subset is Transitional XLSX with workbook and worksheet parts in their standard locations. The projector preserves visible inline text, referenced shared strings with plain text or unformatted text runs, numbers and booleans. It rebuilds the workbook from those values at their original coordinates. It omits hidden or unclear sheets, rows and column spans, and discards formulas, formula caches and unsupported cell types such as errors and explicit dates. If a stylesheet is present, only a recognized neutral default style is eligible. Rows, columns, cells and text runs with other styles are omitted. An unsupported default style yields an empty projection. A formula with a range, applied filtering, merged cells or conditional formatting in a visible sheet causes rejection because its result or visibility can span multiple cells. The output omits source styles, comments and print settings.
+
+The reader rejects external relationships, macros, unsupported package parts and ambiguous sheet, row or column structures. It limits the input archive and result to 8 MiB each, expanded parts to 24 MiB overall and 8 MiB per part, and accepts at most 128 members, 64 worksheets and 100,000 inspected cells. The projector uses the standard library and keeps its input and result in memory. Its output uses fixed package metadata and uncompressed ZIP members for stable bytes from the same input. Rendering and the lifetime of the projected bytes remain caller responsibilities. Run the synthetic cases with `python -B -m unittest discover -s tests -p test_xlsx.py`.
+
 ## Adjust local worker capacity
 
 Share one `Governor` across the worker threads that compete for the same resources. Configure the initial capacity and the inclusive bounds when creating the governor. By default, the minimum is one and the maximum is the initial capacity. To allow admission to pause, explicitly set the minimum to zero.
