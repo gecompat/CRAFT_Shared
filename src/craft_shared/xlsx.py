@@ -1,4 +1,4 @@
-"""Project visible literal cells from a bounded Transitional XLSX package."""
+"""Project visible cells from a bounded Transitional XLSX package."""
 
 from dataclasses import dataclass
 from io import BytesIO
@@ -36,6 +36,7 @@ _MAX_PROJECTED_TEXT = 4 * 1024 * 1024
 _VISIBLE = (None, "0", "false")
 _COORDINATE = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})")
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+_CONSTANT_FORMULA = re.compile(r"[0-9]+(?:[+*/-][0-9]+)*")
 _SHEET = re.compile(r"xl/worksheets/sheet[0-9]+\.xml")
 _SIMPLE_PARTS = {
     "sharedStrings": ("xl/sharedStrings.xml", _MIME + "sharedStrings+xml"),
@@ -78,6 +79,23 @@ class LiteralProjection:
 
     workbook: bytes | None
     cells: tuple[LiteralCell, ...]
+
+
+@dataclass(frozen=True)
+class FormulaPrintCell:
+    """Position and availability of one formula result in the print projection."""
+
+    position: LiteralCell
+    stored: bool
+
+
+@dataclass(frozen=True)
+class FormulaPrintProjection:
+    """Static print workbook and its original literal and formula coordinates."""
+
+    workbook: bytes | None
+    literals: tuple[LiteralCell, ...]
+    formulas: tuple[FormulaPrintCell, ...]
 
 
 def _require(condition):
@@ -381,6 +399,25 @@ def _literal(cell, shared):
     return None
 
 
+def _static_formula(cell, label):
+    formula = _single(cell, "f")
+    if (formula is None or formula.attrib or cell.get("t", "n") != "n" or cell.get("s") not in {None, "0"}
+            or any(cell.get(key) is not None for key in ("cm", "vm"))):
+        return None
+    expression = formula.text or ""
+    if len(expression) > 128 or not _CONSTANT_FORMULA.fullmatch(expression):
+        return None
+    value = _single(cell, "v")
+    _require(not len(formula) and all(child.tag in {_M + "f", _M + "v"} for child in cell)
+             and (value is None or not len(value)))
+    if value is None or not value.text:
+        return ("inlineStr", label), False
+    raw = value.text
+    if len(raw) > 64 or not _NUMBER.fullmatch(raw) or not isfinite(float(raw)):
+        return None
+    return ("n", raw), True
+
+
 def _source_cells(sheet, budget):
     _require(all(child.tag in {_M + name for name in (
         "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData",
@@ -426,21 +463,37 @@ def _source_cells(sheet, budget):
                 yield cell
 
 
-def _renderable_sheet(parts, path, shared, budget):
+def _print_layout(sheet, missing_columns, label):
+    properties = ET.Element("sheetPr")
+    ET.SubElement(properties, "pageSetUpPr", fitToPage="1")
+    sheet.insert(0, properties)
+    columns = ET.Element("cols")
+    for column in sorted(missing_columns):
+        ET.SubElement(columns, "col", min=str(column), max=str(column),
+                      width=str(max(22, 2 * len(label) + 4)), customWidth="1")
+    sheet.insert(1, columns)
+    ET.SubElement(sheet, "pageSetup", fitToWidth="1", fitToHeight="0")
+
+
+def _renderable_sheet(parts, path, shared, budget, missing_label):
     sheet = _xml(parts, path, _M + "worksheet")
     output = ET.Element("worksheet", xmlns=_MAIN)
     data = ET.SubElement(output, "sheetData")
     last_row = None
     addresses = []
+    formulas = []
+    missing_columns = set()
     for cell in _source_cells(sheet, budget):
-        literal = _literal(cell, shared)
-        if literal is None:
+        formula = _static_formula(cell, missing_label) if missing_label is not None else None
+        rendered = formula[0] if formula is not None else _literal(cell, shared)
+        if rendered is None:
             continue
-        kind, text = literal
+        kind, text = rendered
         budget[1] += len(text.encode("utf-8"))
         _bounded(budget[1] <= _MAX_PROJECTED_TEXT)
         address = cell.attrib["r"]
-        number = str(_address(address)[1])
+        column, row = _address(address)
+        number = str(row)
         if last_row is None or last_row.get("r") != number:
             last_row = ET.SubElement(data, "row", r=number)
         target = ET.SubElement(last_row, "c", r=address, t=kind)
@@ -449,8 +502,16 @@ def _renderable_sheet(parts, path, shared, budget):
         else:
             value = ET.SubElement(target, "v")
         value.text = text
-        addresses.append(address)
-    return output, addresses
+        if formula is None:
+            addresses.append(address)
+        else:
+            stored = formula[1]
+            formulas.append((address, stored))
+            if not stored:
+                missing_columns.add(column)
+    if missing_columns:
+        _print_layout(output, missing_columns, missing_label)
+    return output, addresses, formulas
 
 
 def _write_workbook(sheets, date1904):
@@ -491,30 +552,50 @@ def _write_workbook(sheets, date1904):
     return stream.getvalue()
 
 
-def _project(source):
+def _project(source, *, missing_label=None):
     parts = _read_parts(source)
     links, string_part = _classify_parts(parts)
     specs, date1904 = _sheet_specs(parts, links)
     if not _neutral_style(parts):
-        return LiteralProjection(None, ())
+        return None, (), ()
     strings = _xml(parts, string_part, _M + "sst") if string_part else ()
     _bounded(len(strings) <= _MAX_CELLS)
     _require(all(entry.tag == _M + "si" for entry in strings))
     sheets = []
     cells = []
+    formulas = []
     budget = [0, 0]
     for name, sheet_id, path in specs:
-        sheet, addresses = _renderable_sheet(parts, path, strings, budget)
-        if addresses:
+        sheet, addresses, results = _renderable_sheet(parts, path, strings, budget, missing_label)
+        if addresses or results:
             sheets.append((name, sheet_id, sheet))
             cells.extend(LiteralCell(name, sheet_id, address) for address in addresses)
-    return LiteralProjection(_write_workbook(sheets, date1904) if sheets else None, tuple(cells))
+            formulas.extend(FormulaPrintCell(LiteralCell(name, sheet_id, address), stored)
+                            for address, stored in results)
+    return _write_workbook(sheets, date1904) if sheets else None, tuple(cells), tuple(formulas)
+
+
+def _checked_project(source, *, missing_label=None):
+    _require(type(source) is bytes and source)
+    try:
+        return _project(source, missing_label=missing_label)
+    except (BadZipFile, ET.ParseError, UnicodeError, EOFError, OSError, RuntimeError, ZlibError):
+        raise XlsxProjectionError("invalid_workbook") from None
 
 
 def project_visible_literals(source: bytes) -> LiteralProjection:
     """Project already-authorized immutable bytes. This operation performs no I/O."""
-    _require(type(source) is bytes and source)
+    workbook, cells, _ = _checked_project(source)
+    return LiteralProjection(workbook, cells)
+
+
+def project_formula_print(source: bytes, *, missing_label: str) -> FormulaPrintProjection:
+    """Create a formula-free print view of literals and supported stored formula results."""
     try:
-        return _project(source)
-    except (BadZipFile, ET.ParseError, UnicodeError, EOFError, OSError, RuntimeError, ZlibError):
-        raise XlsxProjectionError("invalid_workbook") from None
+        if (type(missing_label) is not str or not 1 <= len(missing_label) <= 32
+                or not missing_label.strip() or not missing_label.isprintable()):
+            raise XlsxProjectionError("invalid_print_label")
+        return FormulaPrintProjection(*_checked_project(source, missing_label=missing_label))
+    except XlsxProjectionError as error:
+        error.operation = "project_formula_print"
+        raise

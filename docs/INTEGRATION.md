@@ -33,6 +33,14 @@ The supported subset is Transitional XLSX with workbook and worksheet parts in t
 
 The reader rejects external relationships, macros, unsupported package parts and ambiguous sheet, row or column structures. It limits the input archive and result to 8 MiB each, expanded parts to 24 MiB overall and 8 MiB per part, and accepts at most 128 members, 64 worksheets and 100,000 inspected cells. The projector uses the standard library and keeps its input and result in memory. Its output uses fixed package metadata and uncompressed ZIP members for stable bytes from the same input. Rendering and the lifetime of the projected bytes remain caller responsibilities. Run the synthetic cases with `python -B -m unittest discover -s tests -p test_xlsx.py`.
 
+## Prepare a static spreadsheet print view
+
+`craft_shared.xlsx.project_formula_print(source, missing_label="Formula value missing")` accepts the same authorized XLSX bytes and uses the same visibility and structural limits. `FormulaPrintProjection.workbook` contains the new print workbook. `literals` contains its original literal cell coordinates. Each entry in `formulas` contains the original `position` and a `stored` flag. The flag distinguishes a stored numeric result, including zero, from a missing result. Supply a printable, nonblank label of at most 32 characters in the display language. If there are no eligible cells, `workbook` is `None` and both coordinate lists are empty.
+
+The supported formulas have at most 128 characters and use unsigned integer operands with `+`, `-`, `*` or `/`. Their formula elements have no attributes. Stored numeric results are copied exactly as values. Empty or absent results use the supplied text label. Formulas with references, shared formulas, explicit formula attributes, nonnumeric results and ambiguous structures remain subject to the exclusion or rejection rules above. The print workbook contains static cells. A sheet with a missing-value label widens the affected columns and fits the print layout to one page across.
+
+Bind print evidence to the original document ID, revision, print profile and page position. Check authorization again before delivery and after reopening. Give this layout its own profile so existing page anchors continue to use their original projection. Use the existing literal projector for literal search and indexing. Treat the missing-value labels as presentation text. For `XlsxProjectionError`, the operation is `project_formula_print`.
+
 ## Adjust local worker capacity
 
 Share one `Governor` across the worker threads that compete for the same resources. Configure the initial capacity and the inclusive bounds when creating the governor. By default, the minimum is one and the maximum is the initial capacity. To allow admission to pause, explicitly set the minimum to zero.
