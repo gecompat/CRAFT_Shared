@@ -25,6 +25,12 @@ The test run should end with `OK`. When installing both repositories, follow the
 
 The [companion application](https://github.com/gecompat/CRAFT) contains the SQL coordination adapter, client probes and the end-to-end synthetic exercise. Use matching reviewed revisions and verify both dependency sets before integration.
 
+## Project subtitle playback intervals
+
+`craft_shared.media.subtitle_timeline(media, packets)` consumes the format and stream metadata plus the packet list from a caller-owned ffprobe run. It returns exact rational millisecond intervals with the original stream index, in packet order. The format start time is the shared playback origin for every track. Stream-specific offsets therefore remain visible. Packets from other registered tracks are ignored. Subtitle tracks with an unusable time base are reported in `unavailable_streams`. `omitted_packets` counts unidentifiable packets and selected subtitle packets with invalid or negative playback timing. The function raises `SubtitleTimelineError` when the container origin or the identity of the streams cannot be established. Use its category and opaque reference in the caller's approved diagnostics.
+
+The function reads no files and starts no subprocesses. Supply metadata and packets from the same authorized source revision and apply the caller's input and execution limits before probing. Bind any resulting evidence to that revision and check current source and segment grants before delivering it or reopening it. These intervals describe subtitle packets. They do not establish the spoken words or certify subtitle content.
+
 ## Project visible spreadsheet literals
 
 `craft_shared.xlsx.project_visible_literals(source)` accepts already authorized, immutable XLSX bytes. It returns a `LiteralProjection` with `workbook` and `cells`. Each `LiteralCell` has the original `sheet_name`, numeric `sheet_id` and A1 `address`. An empty result has `workbook is None` and no coordinates. Keep the original identity and revision in the caller's request context, and recheck authorization at delivery and on reopening. Handle `XlsxProjectionError` using its safe message and reference. The caller can record that same reference with the component, operation and category in its authorized diagnostics.
