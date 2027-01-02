@@ -7,7 +7,8 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from craft_shared.xlsx import LiteralCell, XlsxProjectionError, project_visible_literals
+from craft_shared.xlsx import FormulaPrintCell, LiteralCell, XlsxProjectionError
+from craft_shared.xlsx import project_formula_print, project_visible_literals
 
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -136,6 +137,64 @@ class ProjectionTests(unittest.TestCase):
     def test_unknown_sheet_status_does_not_remove_visible_sibling(self):
         self.assertEqual(project_visible_literals(fixture(state="ambiguous")).cells,
                          (LiteralCell("Sibling", 8, "A1"),))
+
+    def test_formula_print_copies_only_supported_visible_results_as_static_cells(self):
+        markup = WORKSHEET.replace('</row>', '''
+          <c r="L1"><f>Private!A1</f><v>971284</v></c>
+          <c r="M1"><f>A2+1</f><v>971285</v></c>
+          <c r="N1"><f>2+3</f><v>NaN</v></c>
+          <c r="O1" s="1"><f>2+3</f><v>971286</v></c>
+          <c r="P1" t="str"><f>2+3</f><v>971287</v></c>
+          </row>''', 1).replace('<c r="A2" t="s"><v>2</v></c>',
+                                    '<c r="A2"><f>1+1</f><v>971288</v></c>')
+        raw = fixture(markup)
+        result = project_formula_print(raw, missing_label="Formula value missing")
+        self.assertEqual(result.literals, project_visible_literals(raw).cells)
+        self.assertEqual(result.formulas, tuple(
+            FormulaPrintCell(LiteralCell("Primary", 27, address), stored)
+            for address, stored in (("F1", True), ("G1", True), ("H1", False), ("I1", False))
+        ))
+        self.assertEqual(result, project_formula_print(fixture(markup.replace("971284", "971289")),
+                                                       missing_label="Formula value missing"))
+        sheet = f"{{{MAIN}}}"
+        with ZipFile(BytesIO(result.workbook)) as archive:
+            body = archive.read("xl/worksheets/sheet1.xml")
+            for marker in (b"Private!A1", b"A2+1", b"2+3", b"97128", b"NaN"):
+                self.assertNotIn(marker, body)
+            root = ET.fromstring(body)
+            self.assertEqual(root.findall(f".//{sheet}f"), [])
+            values = {cell.attrib["r"]: (cell.attrib["t"],
+                      cell.findtext(sheet + "v", cell.findtext(f"{sheet}is/{sheet}t")))
+                      for cell in root.findall(f"{sheet}sheetData/{sheet}row/{sheet}c")}
+            self.assertEqual({key: values[key] for key in ("F1", "G1", "H1", "I1")},
+                             {"F1": ("n", "3"), "G1": ("n", "0"),
+                              "H1": ("inlineStr", "Formula value missing"),
+                              "I1": ("inlineStr", "Formula value missing")})
+            self.assertEqual({col.get("min") for col in root.findall(f"{sheet}cols/{sheet}col")}, {"8", "9"})
+            self.assertEqual(root.find(sheet + "pageSetup").attrib, {"fitToWidth": "1", "fitToHeight": "0"})
+            sibling = ET.fromstring(archive.read("xl/worksheets/sheet2.xml"))
+            self.assertIsNone(sibling.find(sheet + "cols"))
+
+    def test_formula_print_failure_identifies_the_public_operation(self):
+        for raw, label, category in ((b"invalid", "Missing", "invalid_workbook"),
+                                     (b"invalid", "bad\nlabel", "invalid_print_label"),
+                                     (b"invalid", " " * 33, "invalid_print_label")):
+            with self.subTest(category=category), self.assertRaises(XlsxProjectionError) as raised:
+                project_formula_print(raw, missing_label=label)
+            self.assertEqual(raised.exception.category, category)
+            self.assertEqual(raised.exception.operation, "project_formula_print")
+            self.assertIn(raised.exception.reference, str(raised.exception))
+            self.assertNotIn(label, str(raised.exception))
+
+    def test_formula_only_sheet_produces_a_print_workbook(self):
+        raw = fixture('<sheetData><row r="1"><c r="A1"><f>3+5</f></c></row></sheetData>', extra_parts={
+            "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{MAIN}"><sheetData/></worksheet>',
+        })
+        result = project_formula_print(raw, missing_label="Formula value missing")
+        self.assertEqual(result.literals, ())
+        self.assertEqual(result.formulas, (FormulaPrintCell(LiteralCell("Primary", 27, "A1"), False),))
+        with ZipFile(BytesIO(result.workbook)) as archive:
+            self.assertIn(b"Formula value missing", archive.read("xl/worksheets/sheet1.xml"))
 
     def test_no_visible_literals_has_no_renderable_workbook(self):
         workbook = fixture(state="hidden")
